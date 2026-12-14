@@ -1,0 +1,30 @@
+name: Sync upstream release
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge latest upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAG=$(gh api repos/xy-tuoren/agy-family/releases/latest --jq .tag_name)
+          echo "Latest release: $TAG"
+          git remote add upstream https://github.com/xy-tuoren/agy-family.git
+          git fetch upstream --tags
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "Already on $TAG or newer, nothing to do."
+            exit 0
+          fi
+          git merge "$TAG" --no-edit -X theirs
+          git push origin main
