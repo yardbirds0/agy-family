@@ -65,7 +65,7 @@ import {
 export { clientConfigDir };
 
 export const FAMILY_HOOK_NAME = 'agy-family';
-export const HOOK_CLIENT_VERSION = '0.7.9';
+export const HOOK_CLIENT_VERSION = '0.7.10';
 const MANAGED_SKILL_MARKER = '<!-- agy-family: managed skill -->';
 const OVER_CAP_REMINDER_COOLDOWN_MS = 30 * 60 * 1000;
 const LOCK_CHECK_TTL_UNLOCKED_MS = 60 * 1000;
@@ -812,9 +812,12 @@ function formatStatusText(board, cfg) {
   const pendingNotices = [
     ...pendingRawWindows.map((w) => {
       const hasUsage = (Number(w.tokens) || 0) > 0 || (Number(w.steps) || 0) > 0;
+      const pendingCovSuffix = Number(w.pendingCoveragePct) > 0
+        ? `（另有 +${numSafe(w.pendingCoveragePct)}% 暂不摊入已同步成员）`
+        : '';
       return w.reason === 'coverage' && hasUsage
-        ? `ℹ️ 额度估算中（待核对） · ${formatPendingWindow(w)}`
-        : `⚠️ 家庭额度待核对 · ${formatPendingWindow(w)}`;
+        ? `ℹ️ 额度估算中（待核对） · ${formatPendingWindow(w)}${pendingCovSuffix}`
+        : `⚠️ 家庭额度待核对 · ${formatPendingWindow(w)}${pendingCovSuffix}`;
     }),
     ...(s.quotaWindows || [])
       .filter((w) => !w.unlimited && String(w.pool || '').endsWith('weekly') && Number(w.unattributedPct) > 0 && !pendingWinKeys.has(w.pool))
