@@ -3,8 +3,10 @@
 
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.10';
+export const SERVER_VERSION = '0.7.12';
 export const RECENT_CLIENT_VERSIONS = [
+  '0.7.12',
+  '0.7.11',
   '0.7.10',
   '0.7.9',
   '0.7.8',
@@ -147,7 +149,7 @@ export function safeDecodeURIComponent(raw) {
 }
 
 export function encodeSessionSnapshot({ memberTokenHash = null, adminKeyHash = null, scope = 'member' }) {
-  if (scope === 'admin') {
+  if (scope === 'admin' || scope === 'viewer') {
     if (!adminKeyHash) return null;
     return memberTokenHash ? `${memberTokenHash}|admin:${adminKeyHash}` : `admin:${adminKeyHash}`;
   }
@@ -379,6 +381,38 @@ export async function runBatchedWrites(db, statements) {
   }
 }
 
+export async function runBatchRead(db, statements = []) {
+  if (!Array.isArray(statements) || statements.length === 0) return [];
+  if (typeof db.batchRead === 'function') {
+    try {
+      const rowsList = await db.batchRead(statements);
+      if (Array.isArray(rowsList) && rowsList.length === statements.length) {
+        return rowsList.map((r) => (Array.isArray(r) ? r : []));
+      }
+    } catch (err) {
+      if (!/no such (table|column)/i.test(String(err?.message || err || ''))) {
+        throw err;
+      }
+      // Fall back to per-statement execution so minimal/pre-migration fixture DBs can
+      // gracefully skip optional tables without masking real database errors.
+    }
+  }
+  const out = [];
+  for (const s of statements) {
+    try {
+      const rows = await db.all(s.sql, s.params || []);
+      out.push(Array.isArray(rows) ? rows : []);
+    } catch (err) {
+      if (s.optional && /no such (table|column)/i.test(String(err?.message || err || ''))) {
+        out.push([]);
+      } else {
+        throw err;
+      }
+    }
+  }
+  return out;
+}
+
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
   (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -493,6 +527,23 @@ export const REBASELINE_ODOMETER_SQL = `INSERT INTO device_odometers
  ON CONFLICT (member_id, device_id)
  DO UPDATE SET
    max_db_files = MAX(device_odometers.max_db_files, excluded.max_db_files),
+   max_all_time_steps = excluded.max_all_time_steps,
+   max_all_time_tokens = excluded.max_all_time_tokens,
+   last_db_files = excluded.last_db_files,
+   last_all_time_steps = excluded.last_all_time_steps,
+   last_all_time_tokens = excluded.last_all_time_tokens,
+   last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
+   session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
+   updated_at = excluded.updated_at`;
+
+// Used once when a bound device upgrades from <= 0.7.11 to >= 0.7.12 and skips Orca by default,
+// resetting max_db_files as well so future benign single-chat cleanups do not trip the old Orca-inclusive peak.
+export const REBASELINE_ODOMETER_FULL_SQL = `INSERT INTO device_odometers
+  (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (member_id, device_id)
+ DO UPDATE SET
+   max_db_files = excluded.max_db_files,
    max_all_time_steps = excluded.max_all_time_steps,
    max_all_time_tokens = excluded.max_all_time_tokens,
    last_db_files = excluded.last_db_files,

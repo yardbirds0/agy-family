@@ -22,9 +22,11 @@ import {
   normalizeClientPlatform,
   readJsonBody,
   REBASELINE_BUCKET_SQL,
+  REBASELINE_ODOMETER_FULL_SQL,
   REBASELINE_ODOMETER_SQL,
   resolveEffectiveMinClientVersion,
   runBatchedWrites,
+  runBatchRead,
   SERVER_VERSION,
   UPSERT_BUCKET_SQL,
   UPSERT_MEMBER_DEVICE_SQL,
@@ -44,6 +46,7 @@ import {
 import {
   buildBoardPayload,
   classifyQuotaPoolForModel,
+  computeMemberCapsFromBuckets,
   computeMemberCapsSnapshot,
   evaluateMemberLockState,
   getPeriodWindow,
@@ -53,6 +56,7 @@ import {
   normalizeMemberLockMode,
   normalizeOverQuotaAction,
   normalizeSubscriptionQuotaPayload,
+  reconcileFamilySubscriptionQuota,
   roundUsd,
 } from '../stats.mjs';
 import { acceptedCoverage, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
@@ -87,9 +91,18 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     await auth.clearAuthFailure('sync-auth', statusClientIp);
 
     const settings = await loadSettings(db, envDefaults);
-    const todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+    const statusRaw = {};
+    const todayBoard = await buildBoardPayload(db, {
+      period: 'today',
+      envDefaults,
+      now,
+      preloadedSettings: settings,
+      outRaw: statusRaw,
+    });
     const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
-    const capSnap = await computeMemberCapsSnapshot(db, member, settings, now);
+    const capSnap =
+      statusRaw.capsByMemberId?.get(member.id) ||
+      computeMemberCapsFromBuckets(statusRaw.buckets || [], member, settings, now);
     const resetAt =
       todayMember?.subscriptionUsage?.[todayMember?.limitingQuotaPool || 'gemini']?.resetAt ||
       todayBoard.summary.quotaResetAt ||
@@ -262,56 +275,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       );
     }
 
-    // Enforce per-member active device ceiling to prevent random deviceId storage flooding
-    const knownDevicesRows = await db.all(
-      `SELECT DISTINCT device_id FROM (
-         SELECT device_id FROM device_odometers WHERE member_id = ?
-         UNION
-         SELECT device_id FROM usage_buckets WHERE member_id = ?
-         UNION
-         SELECT device_id FROM member_devices WHERE member_id = ?
-       )`,
-      [member.id, member.id, member.id],
-    );
-    const knownDevices = new Set((knownDevicesRows || []).map((r) => r.device_id));
-    if (!knownDevices.has(deviceId) && knownDevices.size >= MAX_DEVICES_PER_MEMBER) {
-      const recentDevLimit = await db.get(
-        `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'device.limit' AND detected_at >= ? LIMIT 1`,
-        [member.id, deviceId, now - 30 * 60_000],
-      );
-      if (!recentDevLimit) {
-        await db.run(
-          'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            randomId('int'),
-            member.id,
-            member.name,
-            deviceId,
-            'device.limit',
-            'high',
-            `${member.name} 尝试从第 ${knownDevices.size + 1} 台新设备同步数据，已超出每人最多 ${MAX_DEVICES_PER_MEMBER} 台的限制并被拦截。可能原因：邀请码被分享给他人或多次重装换机；如属正常换机请在后台重置邀请码。`,
-            now,
-          ],
-        );
-      }
-      const devDayKey = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin }).dateKey;
-      await sendDedupedAlert({
-        db,
-        alertKey: `device:limit:${member.id}:${devDayKey}`,
-        kind: 'integrity.device_limit',
-        title: `[${settings.boardTitle}] 成员设备数超出上限（已拦截）`,
-        message: `${member.name} 尝试从第 ${knownDevices.size + 1} 台新设备同步（每人上限 ${MAX_DEVICES_PER_MEMBER} 台），系统已拒绝同步。可能原因：邀请码外泄或频繁换机，如属正常换机可在后台重置邀请码。`,
-        settings,
-        payload: { memberName: member.name, deviceId, maxDevices: MAX_DEVICES_PER_MEMBER },
-        now,
-        fetchFn,
-      });
-      return jsonRes(
-        { error: `Device limit reached for member (max ${MAX_DEVICES_PER_MEMBER}). Ask your manager to rotate your invite if you switched devices.` },
-        429,
-      );
-    }
-
     const maxAllowedTs = now + 24 * 60 * 60 * 1000;
     const minAllowedTs = now - MAX_BUCKET_AGE_MS;
     const memberUsageSince =
@@ -392,6 +355,107 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
 
+    const clientKind = body.client?.kind === 'extension' ? 'extension' : 'cli';
+    const clientVersion = String(body.client?.version || '').slice(0, 24);
+    const clientPlatform = normalizeClientPlatform(body.client?.platform);
+    const syncIp = extractClientIp(request);
+    const syncGeo = extractClientGeo(request);
+    const normSubQuota = normalizeSubscriptionQuotaPayload(body.subscriptionQuota, now);
+    const needOdoRead = Boolean(!unverifiedHostedTotals && accountStatus !== 'mismatch' && body.odometer && typeof body.odometer === 'object');
+
+    // Batch all pre-write sync reads (device ceiling, previous version state, existing buckets,
+    // odometer, and previous master quota) into a single D1 round-trip.
+    const preReadSpecs = [
+      {
+        key: 'knownDevices',
+        sql: `SELECT DISTINCT device_id FROM (
+           SELECT device_id FROM device_odometers WHERE member_id = ?
+           UNION
+           SELECT device_id FROM usage_buckets WHERE member_id = ?
+           UNION
+           SELECT device_id FROM member_devices WHERE member_id = ?
+         )`,
+        params: [member.id, member.id, member.id],
+      },
+    ];
+    if (clientVersion) {
+      preReadSpecs.push({
+        key: 'prevDev',
+        sql: `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
+           LEFT JOIN member_devices d USING (member_id, device_id)
+           LEFT JOIN device_version_state b USING (member_id, device_id)`,
+        params: [member.id, deviceId],
+        optional: true,
+      });
+    }
+    if (normalizedBuckets.length > 0) {
+      preReadSpecs.push({
+        key: 'existingBuckets',
+        sql: 'SELECT bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+        params: [member.id, deviceId, minHour, maxHour],
+      });
+    }
+    if (needOdoRead) {
+      preReadSpecs.push({
+        key: 'prevOdo',
+        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        params: [member.id, deviceId],
+        optional: true,
+      });
+    }
+    if (normSubQuota) {
+      preReadSpecs.push(
+        { key: 'subQuotas', sql: 'SELECT * FROM subscription_quotas', optional: true },
+        {
+          key: 'activeMembers',
+          sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
+        },
+      );
+    }
+    const preReadValues = await runBatchRead(db, preReadSpecs);
+    const preReadByKey = Object.fromEntries(preReadSpecs.map((spec, idx) => [spec.key, preReadValues[idx] || []]));
+
+    // Enforce per-member active device ceiling to prevent random deviceId storage flooding
+    const knownDevicesRows = preReadByKey.knownDevices || [];
+    const knownDevices = new Set((knownDevicesRows || []).map((r) => r.device_id));
+    if (!knownDevices.has(deviceId) && knownDevices.size >= MAX_DEVICES_PER_MEMBER) {
+      const recentDevLimit = await db.get(
+        `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'device.limit' AND detected_at >= ? LIMIT 1`,
+        [member.id, deviceId, now - 30 * 60_000],
+      );
+      if (!recentDevLimit) {
+        await db.run(
+          'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            randomId('int'),
+            member.id,
+            member.name,
+            deviceId,
+            'device.limit',
+            'high',
+            `${member.name} 尝试从第 ${knownDevices.size + 1} 台新设备同步数据，已超出每人最多 ${MAX_DEVICES_PER_MEMBER} 台的限制并被拦截。可能原因：邀请码被分享给他人或多次重装换机；如属正常换机请在后台重置邀请码。`,
+            now,
+          ],
+        );
+      }
+      const devDayKey = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin }).dateKey;
+      await sendDedupedAlert({
+        db,
+        alertKey: `device:limit:${member.id}:${devDayKey}`,
+        kind: 'integrity.device_limit',
+        title: `[${settings.boardTitle}] 成员设备数超出上限（已拦截）`,
+        message: `${member.name} 尝试从第 ${knownDevices.size + 1} 台新设备同步（每人上限 ${MAX_DEVICES_PER_MEMBER} 台），系统已拒绝同步。可能原因：邀请码外泄或频繁换机，如属正常换机可在后台重置邀请码。`,
+        settings,
+        payload: { memberName: member.name, deviceId, maxDevices: MAX_DEVICES_PER_MEMBER },
+        now,
+        fetchFn,
+      });
+      return jsonRes(
+        { error: `Device limit reached for member (max ${MAX_DEVICES_PER_MEMBER}). Ask your manager to rotate your invite if you switched devices.` },
+        429,
+      );
+    }
+
     const writeStmts = [];
     const rollbackFindings = [];
     const increasedPools = new Set();
@@ -403,58 +467,45 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let addedUsd = 0;
     let maxIncreasedBucketHour = 0;
 
-    const clientKind = body.client?.kind === 'extension' ? 'extension' : 'cli';
-    const clientVersion = String(body.client?.version || '').slice(0, 24);
-    const clientPlatform = normalizeClientPlatform(body.client?.platform);
-    const syncIp = extractClientIp(request);
-    const syncGeo = extractClientGeo(request);
-
     // Inspect previous device version once up front so we can both detect suspicious downgrades
     // and treat the one-time <=0.7.7 -> >=0.7.8 t3code/acp fork-dedup upgrade cleanly without
     // firing false tamper alerts or trapping the device in coverage backoff.
     let observation;
     let versionDowngradeSummary = '';
+    let isClientVersionDowngrade = false;
     if (clientVersion) {
-      try {
-        const prevDev = await db.get(
-          `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
-           LEFT JOIN member_devices d USING (member_id, device_id)
-           LEFT JOIN device_version_state b USING (member_id, device_id)`,
-          [member.id, deviceId],
+      const prevDev = (preReadByKey.prevDev || [])[0] || null;
+      observation = prevDev;
+      if (
+        prevDev &&
+        prevDev.client_version &&
+        compareSemverStr(clientVersion, prevDev.client_version) < 0
+      ) {
+        isClientVersionDowngrade = true;
+        const recentDown = await db.get(
+          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
+          [member.id, deviceId, now - 24 * 3_600_000],
         );
-        observation = prevDev;
-        if (
-          prevDev &&
-          prevDev.client_kind === clientKind &&
-          prevDev.client_version &&
-          compareSemverStr(clientVersion, prevDev.client_version) < 0
-        ) {
-          const recentDown = await db.get(
-            `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
-            [member.id, deviceId, now - 24 * 3_600_000],
-          );
-          if (!recentDown) {
-            versionDowngradeSummary = `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，可能是手动降级或使用了修改版客户端。`;
-            writeStmts.push({
-              sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-              params: [
-                randomId('int'),
-                member.id,
-                member.name,
-                deviceId,
-                'version.downgrade',
-                'warn',
-                versionDowngradeSummary.slice(0, 400),
-                now,
-              ],
-            });
-          }
+        if (!recentDown) {
+          versionDowngradeSummary = `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，可能是手动降级或使用了修改版客户端。`;
+          writeStmts.push({
+            sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            params: [
+              randomId('int'),
+              member.id,
+              member.name,
+              deviceId,
+              'version.downgrade',
+              'warn',
+              versionDowngradeSummary.slice(0, 400),
+              now,
+            ],
+          });
         }
-      } catch {
-        // Ignore when member_devices table is unavailable during partial migration.
       }
     }
 
+    let prefetchedOdo = needOdoRead ? ((preReadByKey.prevOdo || [])[0] || null) : undefined;
     const isPre078Upgrade = Boolean(
       observation?.client_version &&
         clientVersion &&
@@ -465,7 +516,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     );
     let isHostedDedupUpgrade = false;
     let canRebaselineHostedBuckets = false;
-    let prefetchedOdo = undefined;
+    let cachedPriorDowngrade = null;
+    const hasPriorDowngrade = async () => {
+      if (cachedPriorDowngrade !== null) return cachedPriorDowngrade;
+      const row = await db.get(
+        `SELECT 1 AS ok FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' LIMIT 1`,
+        [member.id, deviceId],
+      );
+      cachedPriorDowngrade = Boolean(row);
+      return cachedPriorDowngrade;
+    };
     if (isPre078Upgrade) {
       let hasHostedForkHistory = normalizedBuckets.some((nb) => nb.source === 't3code' || nb.source === 'acp');
       if (!hasHostedForkHistory) {
@@ -475,39 +535,45 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         );
         hasHostedForkHistory = Boolean(priorHosted);
       }
-      if (hasHostedForkHistory) {
-        const priorDowngrade = await db.get(
-          `SELECT 1 AS ok FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' LIMIT 1`,
-          [member.id, deviceId],
-        );
-        if (!priorDowngrade) {
-          isHostedDedupUpgrade = true;
-          if (!unverifiedHostedTotals && accountStatus !== 'mismatch' && body.odometer && typeof body.odometer === 'object') {
-            try {
-              prefetchedOdo = await db.get(
-                'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
-                [member.id, deviceId],
-              );
-            } catch {
-              prefetchedOdo = await db.get(
-                'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens FROM device_odometers WHERE member_id = ? AND device_id = ?',
-                [member.id, deviceId],
-              );
-            }
-            const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
-            const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
-            canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
-          }
+      if (hasHostedForkHistory && !(await hasPriorDowngrade())) {
+        isHostedDedupUpgrade = true;
+        if (needOdoRead) {
+          const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
+          const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
+          canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
         }
       }
     }
-
-    // Check existing buckets for monotonic rollback attempts (1 SELECT covering the sync range)
-    if (normalizedBuckets.length > 0) {
-      const existingRows = await db.all(
-        'SELECT bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
-        [member.id, deviceId, minHour, maxHour],
+    // One-time tamper-proof re-baseline when a bound device upgrades from <=0.7.11 to >=0.7.12,
+    // where Orca is skipped by default unless explicitly opted in via trustHostedSources. Prevents
+    // false high-severity odometer.shrink / session.wipe alerts without losing historical Orca rows.
+    const isPre0712Upgrade = Boolean(
+      observation?.client_version &&
+        clientVersion &&
+        /^v?\d+\.\d+\.\d+/i.test(observation.client_version) &&
+        /^v?\d+\.\d+\.\d+/i.test(clientVersion) &&
+        compareSemverStr(observation.client_version, '0.7.12') < 0 &&
+        compareSemverStr(clientVersion, '0.7.12') >= 0,
+    );
+    let isOrcaExclusionUpgradeCandidate = false;
+    if (
+      isPre0712Upgrade &&
+      member.expected_email_hash &&
+      !normalizedBuckets.some((nb) => nb.source === 'orca')
+    ) {
+      const priorOrca = await db.get(
+        "SELECT 1 AS ok FROM usage_buckets WHERE member_id = ? AND device_id = ? AND source = 'orca' LIMIT 1",
+        [member.id, deviceId],
       );
+      if (priorOrca && !(await hasPriorDowngrade())) {
+        isOrcaExclusionUpgradeCandidate = true;
+      }
+    }
+    const isOrcaExclusionUpgrade = Boolean(isOrcaExclusionUpgradeCandidate && needOdoRead && accountStatus !== 'mismatch');
+
+    // Check existing buckets for monotonic rollback attempts (prefetched in batchRead)
+    if (normalizedBuckets.length > 0) {
+      const existingRows = preReadByKey.existingBuckets || [];
       const existingMap = new Map();
       for (const r of existingRows || []) {
         existingMap.set(`${r.bucket_hour_ms}|${r.source}|${r.model}`, r);
@@ -618,7 +684,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const maxSteps = Number(prevOdo?.max_all_time_steps || 0);
       const prevLastDb = Number(prevOdo?.last_db_files ?? maxDb);
       const prevLastSteps = Number(prevOdo?.last_all_time_steps ?? maxSteps);
-      const shouldRebaselineOdometer = Boolean(isHostedDedupUpgrade && prevOdo && dbFiles >= prevLastDb);
+      const shouldRebaselineOdometer = Boolean(
+        prevOdo && ((isHostedDedupUpgrade && dbFiles >= prevLastDb) || isOrcaExclusionUpgrade),
+      );
 
       if (prevOdo && !shouldRebaselineOdometer) {
         const dbDrop = maxDb - dbFiles;
@@ -683,7 +751,11 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
 
       writeStmts.push({
-        sql: shouldRebaselineOdometer ? REBASELINE_ODOMETER_SQL : UPSERT_ODOMETER_SQL,
+        sql: isOrcaExclusionUpgrade && prevOdo
+          ? REBASELINE_ODOMETER_FULL_SQL
+          : shouldRebaselineOdometer
+            ? REBASELINE_ODOMETER_SQL
+            : UPSERT_ODOMETER_SQL,
         params: [
           member.id,
           deviceId,
@@ -826,9 +898,22 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    // Preserve pre-0.7.8 client_version on intermediate multi-batch upgrade requests so the final
-    // batch (which carries odometer & sessionWatermarks) still completes the dedup re-baseline.
-    const deviceVersionToStore = isHostedDedupUpgrade && body.incompleteSync === true ? '' : clientVersion;
+    // Preserve monotonic high-water client_version on downgrade or non-semver stepping-stone
+    // attempts (so a client.kind flip, non-semver string, or dismissed integrity event can never
+    // roll client_version backward to replay an upgrade re-baseline), and defer storing the new
+    // version on intermediate multi-batch / mismatch upgrade packets until the final batch arrives.
+    const isNonSemverOverwrite = Boolean(
+      observation?.client_version &&
+        /^v?\d+\.\d+\.\d+/i.test(observation.client_version) &&
+        clientVersion &&
+        !/^v?\d+\.\d+\.\d+/i.test(clientVersion),
+    );
+    const deferDeviceVersionStore =
+      isClientVersionDowngrade ||
+      isNonSemverOverwrite ||
+      (isHostedDedupUpgrade && body.incompleteSync === true) ||
+      (isOrcaExclusionUpgradeCandidate && (!needOdoRead || accountStatus === 'mismatch'));
+    const deviceVersionToStore = deferDeviceVersionStore ? '' : clientVersion;
 
     writeStmts.push({
       sql: 'UPDATE members SET last_seen_at = ?, last_client_kind = ?, last_client_version = ?, last_email_hash = COALESCE(?, last_email_hash), last_account_status = ? WHERE id = ?',
@@ -870,7 +955,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
     let masterQuotaUpdated = false;
-    const normSubQuota = normalizeSubscriptionQuotaPayload(body.subscriptionQuota, now);
     if (normSubQuota) {
       // Never allow member sync payloads to spoof `source: "manual"` and bypass observedAt monotonic guards.
       normSubQuota.source = 'sync';
@@ -939,11 +1023,21 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         member.role !== 'manager' &&
         normalizeOverQuotaAction(settings.overQuotaAction) === 'auto-lock' &&
         prevMemberLastSeenAt > 0 &&
-        now - prevMemberLastSeenAt >= LOCK_BYPASS_GRACE_MS
+        now - prevMemberLastSeenAt >= LOCK_BYPASS_GRACE_MS &&
+        maxIncreasedBucketHour + 3_600_000 > now - 2 * 3_600_000
       ) {
-        const preBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+        const preRaw = {};
+        const preBoard = await buildBoardPayload(db, {
+          period: 'today',
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+          outRaw: preRaw,
+        });
         const preMember = (preBoard.members || []).find((m) => m.id === member.id) || null;
-        const preCaps = await computeMemberCapsSnapshot(db, member, settings, now);
+        const preCaps =
+          preRaw.capsByMemberId?.get(member.id) ||
+          computeMemberCapsFromBuckets(preRaw.buckets || [], member, settings, now);
         const preLock = evaluateMemberLockState({
           member,
           settings,
@@ -992,10 +1086,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    const prevMasterQuota = masterQuotaUpdated ? await loadMasterSubscriptionQuota(db, now) : null;
+    const prevMasterQuota = masterQuotaUpdated
+      ? reconcileFamilySubscriptionQuota(preReadByKey.subQuotas || [], preReadByKey.activeMembers || [], now)
+          .masterSubscriptionQuota
+      : null;
     await runBatchedWrites(db, writeStmts);
 
-    if (!masterQuotaUpdated && accountStatus !== 'mismatch' && increasedPools.size > 0) {
+    // Always invalidate overlapping peer solo-rate samples when another member backfills
+    // pool usage — even if this sync also refreshed subscriptionQuota (#P1-6).
+    if (accountStatus !== 'mismatch' && increasedPools.size > 0) {
       await invalidateOverlappingSoloSamples(db, {
         memberId: member.id,
         prevLastSeenAt: prevMemberLastSeenAt,
@@ -1018,13 +1117,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       await maybeAlertLowMasterQuota({ db, masterQuota: masterSubscriptionQuota, settings, now, fetchFn });
     }
 
-    const capSnap = await computeMemberCapsSnapshot(db, member, settings, now);
+    const syncDayKey = getPeriodWindow('today', {
+      now,
+      timezoneOffsetMin: settings.timezoneOffsetMin,
+      cycleResetDay: settings.cycleResetDay,
+    }).dateKey;
 
     // Fire deduped integrity webhook alerts
     if (payloadAnomalySummary) {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:payload:${member.id}:${deviceId}:${capSnap.dateKey}`,
+        alertKey: `integrity:payload:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.payload_anomaly',
         title: `[${settings.boardTitle}] 检测到异常用量数据上报`,
         message: payloadAnomalySummary,
@@ -1037,7 +1140,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (versionDowngradeSummary) {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:downgrade:${member.id}:${deviceId}:${capSnap.dateKey}`,
+        alertKey: `integrity:downgrade:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.version_downgrade',
         title: `[${settings.boardTitle}] 检测到成员客户端版本回退`,
         message: versionDowngradeSummary,
@@ -1050,7 +1153,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (rollbackAlertSummary) {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:rollback:${member.id}:${capSnap.dateKey}`,
+        alertKey: `integrity:rollback:${member.id}:${syncDayKey}`,
         kind: 'integrity.rollback',
         title: `[${settings.boardTitle}] 检测到历史用量记录异常减少（已自动保留原值）`,
         message: rollbackAlertSummary,
@@ -1063,7 +1166,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (odometerShrinkSummary) {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:odometer:${member.id}:${capSnap.dateKey}`,
+        alertKey: `integrity:odometer:${member.id}:${syncDayKey}`,
         kind: 'integrity.odometer',
         title: `[${settings.boardTitle}] 检测到成员本地对话记录减少`,
         message: odometerShrinkSummary,
@@ -1076,7 +1179,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (sessionWipeSummary && sessionWipeSeverity !== 'info') {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:session-wipe:${member.id}:${deviceId}:${capSnap.dateKey}`,
+        alertKey: `integrity:session-wipe:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.session_wipe',
         title: `[${settings.boardTitle}] 检测到单个历史会话被删除或篡改`,
         message: sessionWipeSummary,
@@ -1089,7 +1192,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (lockBypassSummary) {
       await sendDedupedAlert({
         db,
-        alertKey: `integrity:lock-bypass:${member.id}:${deviceId}:${capSnap.dateKey}`,
+        alertKey: `integrity:lock-bypass:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.lock_bypassed',
         title: `[${settings.boardTitle}] 被锁定成员绕过客户端拦截继续使用`,
         message: lockBypassSummary,
@@ -1100,21 +1203,47 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
 
-    let todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+    const todayRaw = {};
+    let todayBoard = await buildBoardPayload(db, {
+      period: 'today',
+      envDefaults,
+      now,
+      preloadedSettings: settings,
+      outRaw: todayRaw,
+    });
     const isSubQuotaMode = todayBoard.summary.quotaMode === 'subscription';
     let flaggedQuotaPools = null;
     if (masterQuotaUpdated) {
-      flaggedQuotaPools = await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
+      flaggedQuotaPools = await reportQuotaChange({
+        db,
+        board: todayBoard,
+        prevMasterQuota,
+        settings,
+        now,
+        fetchFn,
+        preloadedMembers: todayRaw.membersRaw,
+        preloadedBuckets: todayRaw.buckets,
+        preloadedBucketsRange: todayRaw.bucketsRange,
+      });
       // When reportQuotaChange records a new unattributed/acute/cycle drop snapshot, rebuild `todayBoard`
       // before evaluating client lock state and threshold webhooks so the triggering sync cannot falsely
       // auto-lock or alert synced members on stale pre-snapshot data (#30).
       if (flaggedQuotaPools && flaggedQuotaPools.size > 0) {
-        todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+        todayBoard = await buildBoardPayload(db, {
+          period: 'today',
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+          outRaw: todayRaw,
+        });
       }
     }
     if (isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)) {
       await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools });
     }
+    const capSnap =
+      todayRaw.capsByMemberId?.get(member.id) ||
+      computeMemberCapsFromBuckets(todayRaw.buckets || [], member, settings, now);
     const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
     const syncResetAt =
       todayMember?.subscriptionUsage?.[todayMember?.limitingQuotaPool || 'gemini']?.resetAt ||
@@ -1209,15 +1338,24 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       ? usageThroughAt !== null
       : body.incompleteSync === false;
     const version = safeVersion(clientVersion);
-    if (version && observation && finalBatch &&
-        !unverifiedHostedTotals && accountStatus !== 'mismatch' && !blockingRollbackCount && accepted === buckets.length) {
+    if (
+      version &&
+      observation &&
+      finalBatch &&
+      !unverifiedHostedTotals &&
+      accountStatus !== 'mismatch' &&
+      !blockingRollbackCount &&
+      accepted === buckets.length
+    ) {
       // Compare the observed revision as well as time: two requests can start in the same millisecond.
-      await db.run(`INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
+      await db.run(
+        `INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
         VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
           success_version=excluded.success_version, success_at=excluded.success_at
         WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
           AND excluded.success_at >= COALESCE(success_at,0)`,
-        [member.id, deviceId, version, now, observation.block_revision ?? 0]);
+        [member.id, deviceId, version, now, observation.block_revision ?? 0],
+      );
     }
     // Legacy v0.6.43–v0.7.2 clients refused to confirm `integrityBlocked` buckets in `pending-buckets.json`,
     // trapping them in a permanent 15-minute backoff loop after deleting even a single chat. Once MAX()

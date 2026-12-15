@@ -354,13 +354,24 @@ test('CLI and hook confirm binding before first hosted sync, preserve native cov
     assert.equal(usage[0].body.odometer.dbFiles, 1);
     assert.equal(usage[0].body.odometer.allTimeSteps, 1);
     assert.equal(typeof usage[0].body.usageThroughAt, 'number');
-    if (!hook) assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+    if (!hook) {
+      assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+      assert.match(out.stdout, /trust-hosted on/);
+    }
 
     // Subsequent syncs on an already-bound client do not waste an extra /api/auth/me round-trip.
+    // Turning trust-hosted on explicitly opts Orca in; turning it off excludes Orca again; --trust-hosted works one-shot.
     available = false;
     requests.length = 0;
-    await runCli(home, origin, ['sync', '--no-probe']);
-    assert.deepEqual(requests.map((r) => r.path), ['/api/sync']);
+    await runCli(home, origin, ['trust-hosted', 'on']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
+    await runCli(home, origin, ['trust-hosted', 'off']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full', '--trust-hosted']);
+    assert.deepEqual(requests.map((r) => r.path), ['/api/sync', '/api/sync', '/api/sync']);
+    assert.deepEqual(requests[0].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
+    assert.deepEqual(requests[1].body.buckets.map((b) => b.source), ['desktop']);
+    assert.deepEqual(requests[2].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
     available = true;
   }
   for (const hook of [false, true]) {
@@ -519,6 +530,58 @@ test('saved usage stays scoped to the original binding, member and device', asyn
       assert.deepEqual(sent, [bucket]);
     }
   }
+});
+
+test('bound upgrade excludes old Orca retries and replay floors while preserving partial native ACKs', async t => {
+  for (const legacy of [false, true]) {
+    const home = profile(t);
+    const dir = clientConfigDir(home);
+    const hash = hashEmailSha256('fixture@family.test');
+    const cfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash };
+    const hourMs = Date.now();
+    const account = { status: 'verified', emailHash: hash };
+    const buckets = ['orca', 'cli', 'desktop'].map(source => ({ hourMs, source, model: 'fixture', inputTokens: 101, steps: 1 }));
+    const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+    const save = (name, value) => writeFileSync(join(dir, name + '.json'), JSON.stringify(value));
+    const payload = { deviceId: 'device', account, buckets: [] };
+    if (legacy) {
+      save('last-payload', { ...payload, syncedAt: 5, buckets });
+      save('last-result', { blockedByMinVersion: true, versionBlockedAt: 6 });
+    } else {
+      save('pending-buckets', { scope, buckets });
+    }
+    save('replay-totals', { scope, buckets: { [`${hourMs}|orca|fixture`]: { bucket: buckets[0], rows: null } } });
+    for (const expected of [['cli', 'desktop'], ['desktop'], []]) {
+      await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: async (_, opts) => {
+        assert.deepEqual(JSON.parse(opts.body).buckets.map(b => b.source), expected);
+        return Response.json({ ok: true, acceptedBuckets: expected.length ? 1 : 0, acceptedBucketIndexes: expected.length ? [0] : [] });
+      } });
+    }
+    const replay = JSON.parse(readFileSync(join(dir, 'replay-totals.json'), 'utf8'));
+    assert.deepEqual(Object.keys(replay.buckets).sort(), [`${hourMs}|cli|fixture`, `${hourMs}|desktop|fixture`]);
+  }
+
+  // With trustHostedSources explicitly enabled, Orca retries ARE preserved for single-account opt-in devices.
+  const optInHome = profile(t);
+  const optInDir = clientConfigDir(optInHome);
+  const hash = hashEmailSha256('fixture@family.test');
+  const hourMs = Date.now();
+  const optInCfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash, trustHostedSources: true };
+  const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+  const orcaBucket = { hourMs, source: 'orca', model: 'fixture', inputTokens: 101, steps: 1 };
+  writeFileSync(join(optInDir, 'pending-buckets.json'), JSON.stringify({ scope, buckets: [orcaBucket] }));
+  let sentSources = [];
+  await pushClientSync({
+    home: optInHome,
+    cfg: optInCfg,
+    payload: { deviceId: 'device', account: { status: 'verified', emailHash: hash }, buckets: [] },
+    nextSyncedHashes: {},
+    fetchFn: async (_, opts) => {
+      sentSources = JSON.parse(opts.body).buckets.map((b) => b.source);
+      return Response.json({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0] });
+    },
+  });
+  assert.deepEqual(sentSources, ['orca'], 'explicit trustHostedSources=true preserves pending Orca retries');
 });
 
 test('legacy unbound hosted usage cannot replay after binding to the same active email', async t => {
@@ -944,4 +1007,114 @@ test('clearing usage_since to null backfills historical buckets on normal delta 
   await runCli(home, origin, ['sync', '--no-probe']);
   sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
   assert.equal(sum, 750, 'clearing usage_since backfills 600 + 150 = 750 without --full or mismatch zero-out');
+});
+
+test('v0.7.11 audit #1: pushClientSync handles !canReplay (unknown account) cleanly without crashing, poisoning pending-buckets.json, or corrupting synced-hashes/expired-buckets', async (t) => {
+  const { pushClientSync, readJsonSafe, clientConfigDir } = await import('../packages/cli/src/client-state.mjs');
+  const { bucketKey, bucketFingerprint, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-audit1-replay-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = clientConfigDir(home);
+  mkdirSync(dir, { recursive: true });
+
+  const boundHash = hashEmailSha256('bound@example.test');
+  const cfg = { url: 'https://audit1.test', token: 'tok_a1', memberId: 'mem_a1', expectedEmailHash: boundHash };
+  const now = Date.now();
+  const h = Math.floor(now / 3_600_000) * 3_600_000;
+  const b1 = { hourMs: h, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, thinkingTokens: 0, steps: 1, estUsd: 0.01 };
+  const b2 = { hourMs: h - 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2000, outputTokens: 300, cacheReadTokens: 0, thinkingTokens: 0, steps: 2, estUsd: 0.02 };
+
+  // 1. Unknown account (`!canReplay`) with pending.size === 0 and 2 fresh buckets: must NOT throw TypeError,
+  //    must NOT write unverified buckets into pending-buckets.json, and must NOT drop usageThroughAt.
+  let seenBody = null;
+  const res = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b1, b2],
+    },
+    nextSyncedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    attributedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    scan: null,
+    fetchFn: async (_url, init) => {
+      seenBody = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(res.acceptedBuckets, 1);
+  assert.equal(seenBody.usageThroughAt, now, 'without prior verified pending buckets, !canReplay must not force deferred');
+  assert.equal(readJsonSafe(join(dir, 'pending-buckets.json')), null, 'unverified buckets must NOT be checkpointed into pending-buckets.json');
+  const savedHashes = readJsonSafe(join(dir, 'synced-hashes.json')) || {};
+  assert.ok(savedHashes[bucketKey(b1)], 'accepted b1 is recorded');
+  assert.equal(savedHashes[bucketKey(b2)], undefined, 'unaccepted b2 must NOT be falsely marked synced in synced-hashes.json');
+
+  // 2. Terminal expired bucket under !canReplay stores the actual bucket (never null/undefined) in expired-buckets.json
+  const ancient = { ...b1, hourMs: now - 500 * 86_400_000 };
+  await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [ancient],
+    },
+    nextSyncedHashes: { [bucketKey(ancient)]: bucketFingerprint(ancient) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 0, acceptedBucketIndexes: [], syncedAt: now }), { status: 200 }),
+  });
+  const expiredSaved = readJsonSafe(join(dir, 'expired-buckets.json'));
+  assert.equal(expiredSaved.buckets.length, 1);
+  assert.equal(expiredSaved.buckets[0].hourMs, ancient.hourMs, 'expired archive must store valid bucket object, never null');
+
+  // 3. When a prior verified failure left a non-retained basis in replay-totals.json & pending-buckets.json,
+  //    a later !canReplay sync that ACKs the identical bucket MUST clean up bases[key] too (no 400-day orphan).
+  const b3 = { hourMs: h - 2 * 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 3000, outputTokens: 400, cacheReadTokens: 0, thinkingTokens: 0, steps: 3, estUsd: 0.03 };
+  await assert.rejects(() =>
+    pushClientSync({
+      cfg,
+      home,
+      payload: {
+        deviceId: 'dev_a1',
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        account: { status: 'verified', emailHash: boundHash },
+        buckets: [b3],
+      },
+      nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      attributedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      scan: null,
+      fetchFn: async () => new Response('down', { status: 503 }),
+    }),
+  );
+  assert.ok(readJsonSafe(join(dir, 'replay-totals.json'))?.buckets?.[bucketKey(b3)], 'failed verified sync records replay basis');
+  const ackUnknown = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now + 60_000,
+      usageThroughAt: now + 60_000,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b3],
+    },
+    nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now + 60_000 }), { status: 200 }),
+  });
+  assert.equal(ackUnknown.lowerBoundBucketCount, 0, 'ACK under !canReplay must clear non-retained replay-totals basis');
+  assert.equal(readJsonSafe(join(dir, 'replay-totals.json')), null, 'replay-totals.json must not be orphaned after identical pending ACK');
 });

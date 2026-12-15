@@ -17,7 +17,7 @@ import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
 import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
 
-const DEFAULT_CLIENT_VERSION = '0.7.10';
+const DEFAULT_CLIENT_VERSION = '0.7.12';
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');
@@ -114,6 +114,7 @@ export async function buildSyncPayload({
   refreshPersonalQuota = true,
   forcePersonalQuota = false,
   personalQuotaFetch = null,
+  personalQuotaTimeoutMs = undefined,
   readKeyring = undefined,
   freshSystemCredential = false,
 } = {}) {
@@ -129,6 +130,7 @@ export async function buildSyncPayload({
         force: forcePersonalQuota === true,
         fetchFn: personalQuotaFetch || undefined,
         env: personalQuotaFetch ? {} : undefined,
+        ...(personalQuotaTimeoutMs !== undefined ? { timeoutMs: personalQuotaTimeoutMs } : {}),
         ...(readKeyring !== undefined ? { readKeyring } : {}),
       });
     } catch {
@@ -151,7 +153,7 @@ export async function buildSyncPayload({
     usageSince !== null && usageSince !== undefined && Number.isFinite(Number(usageSince)) && Number(usageSince) > 0
       ? toHourBucketMs(Number(usageSince))
       : null;
-  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
+  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now, preserveSurface: true });
 
   const detected =
     activeEmailHash !== null && activeEmailHash !== undefined
@@ -160,6 +162,8 @@ export async function buildSyncPayload({
           source: 'explicit',
           bySource: {
             desktop: normalizeSha256Hex(activeEmailHash) || null,
+            desktopApp: normalizeSha256Hex(activeEmailHash) || null,
+            ide: normalizeSha256Hex(activeEmailHash) || null,
             cli: normalizeSha256Hex(activeEmailHash) || null,
           },
         }
@@ -219,6 +223,14 @@ export async function buildSyncPayload({
     attr.hasMismatchSource && syncedHashes && typeof syncedHashes === 'object'
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
+
+  // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
+  // so old mixed totals cannot carry into later mismatch and delta syncs.
+  if (cleanExpected && !trustHostedSources) {
+    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
+      for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
+    }
+  }
 
   const effectiveStatus =
     diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'

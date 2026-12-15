@@ -3,7 +3,7 @@
 
 import '../../core/src/quiet-sqlite-warning.mjs';
 import { execSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,7 +103,7 @@ import {
   promptText,
 } from '../src/prompt.mjs';
 
-const CLI_VERSION = '0.7.10';
+const CLI_VERSION = '0.7.12';
 const THIS_CLI_PATH = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(THIS_CLI_PATH), '..', '..', '..');
 
@@ -202,7 +202,7 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
   agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync local usage across all joined groups and upload personal 5h/weekly quota
   agy-family trust-hosted [on|off|status] [--group <name|index>]
-                                                Allow/disallow unverified Keychain-backed Orca/T3/ACP stores under bound-account mode
+                                                Opt in/out of unverified hosted stores (Orca/T3/ACP) under bound-account mode (enable only if Orca uses your family account exclusively)
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
   agy-family audit [group]                      Inspect the exact last transmitted JSON payload
@@ -349,6 +349,21 @@ async function runMasterQuotaSync({
   return res;
 }
 
+function hostedSkipNotice(stats) {
+  const sources = stats.skippedHostedSources;
+  const hasOrca = sources.includes('orca');
+  const hasOther = sources.some((s) => s !== 'orca');
+  let advice;
+  if (hasOrca && hasOther) {
+    advice = 'Orca lacks per-step account attribution and is skipped by default; if these hosted apps only use your family account on this device, run "agy-family trust-hosted on".';
+  } else if (hasOrca) {
+    advice = 'Orca lacks per-step account attribution and is skipped by default; if this device uses Orca only with your family account, run "agy-family trust-hosted on".';
+  } else {
+    advice = 'If you use your family account there, run "agy-family trust-hosted on".';
+  }
+  return `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${sources.join(', ') || 'hosted'}) under bound-account mode. ${advice}`;
+}
+
 function runSyncOnce(options) {
   if (options.dryRun) return uploadUsage(options);
   const home = options.home || homedir();
@@ -427,6 +442,7 @@ async function uploadUsage({
   const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home, cfg));
   const prevLedger = readJsonSafe(accountLedgerPath(home, cfg));
 
+  const effectiveTrustHosted = Boolean(trustHosted || cfg.trustHostedSources);
   const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats } = await buildSyncPayload({
     deviceId,
     clientKind: 'cli',
@@ -436,7 +452,7 @@ async function uploadUsage({
     syncedHashes: prevHashes,
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
-    trustHostedSources: Boolean(trustHosted || cfg.trustHostedSources),
+    trustHostedSources: effectiveTrustHosted,
     fullSync: dryRun || fullSync,
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
@@ -457,10 +473,7 @@ async function uploadUsage({
       `\n[dry-run] Scanned ${scan.scannedDbs} updated + ${scan.cachedDbs} cached DBs -> ${payload.buckets.length} hourly buckets (account: ${stats.accountStatus}, nothing sent).`,
     );
     if (stats.skippedHostedDbs > 0) {
-      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
-      console.error(
-        `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
-      );
+      console.error(hostedSkipNotice(stats));
     }
     return null;
   }
@@ -475,7 +488,16 @@ async function uploadUsage({
   }
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, assertCurrent: checkSession });
+    res = await pushClientSync({
+      cfg,
+      payload,
+      nextSyncedHashes,
+      attributedHashes,
+      scan,
+      home,
+      trustHostedSources: effectiveTrustHosted,
+      assertCurrent: checkSession,
+    });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
@@ -566,10 +588,7 @@ async function uploadUsage({
       `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
     if (stats.skippedHostedDbs > 0) {
-      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
-      console.log(
-        `${logPrefix}ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
-      );
+      console.log(logPrefix + hostedSkipNotice(stats));
     }
     if (m.quotaStatus === 'over') {
       const msg = isZeroQuota
@@ -691,12 +710,13 @@ async function runHookCommand(eventArg) {
       } catch {}
 
       const chain = readJsonSafe(statusLineChainPath(home));
-      if (chain?.command && !isManagedStatusLineCommand(chain.command)) {
+      if (slDepth < 2 && chain?.command && !isManagedStatusLineCommand(chain.command)) {
         try {
           const out = execSync(chain.command, {
             input: raw,
             encoding: 'utf8',
             timeout: 8_000,
+            windowsHide: true,
             stdio: ['pipe', 'pipe', 'ignore'],
             env: { ...process.env, AGY_FAMILY_STATUSLINE_DEPTH: String(slDepth + 1) },
           });
@@ -884,7 +904,11 @@ async function main() {
   }
   // The OS may have stopped the detached worker (for example during reboot).
   // The first hook or CLI invocation can resume its saved work, even without a new Stop.
-  if (!(cmd === 'sync' && args.includes('--dry-run')) && !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
+  if (
+    !(cmd === 'sync' && args.includes('--dry-run')) &&
+    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
+    !(cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'pre-invocation'))
+  ) {
     try {
       if (inspectAntigravityIntegration().hookEnabled) {
         const { memberships } = readClientMemberships();
@@ -956,8 +980,8 @@ async function main() {
       });
       console.log(
         enabled
-          ? '✓ Enabled trustHostedSources: Keychain-backed Orca/T3/ACP stores will follow your active account attribution ledger.'
-          : '✓ Disabled trustHostedSources: only token-verified hosted stores will be included under bound-account mode.',
+          ? '✓ Enabled trustHostedSources: unverified Orca/T3/ACP stores will be included under bound-account mode.\n  ⚠ Note: Orca does not record per-step account ownership — keep this enabled only if Orca on this device is used exclusively with your family account.'
+          : '✓ Disabled trustHostedSources: Orca is excluded by default (any queued Orca retries are cleared on next sync) and only token-verified T3/ACP stores are included under bound-account mode.',
       );
       return;
     }
@@ -1669,14 +1693,51 @@ async function main() {
 
   if (cmd === 'uninstall') {
     const purgeHosts = args.includes('--purge-hosts');
-    cancelAllPendingSyncs();
-    uninstallAntigravityIntegration();
-    uninstallStatusLineTap();
-    removeMasterConfig();
+    const safeRm = (targetPath, opts = { force: true }) => {
+      try {
+        rmSync(targetPath, opts);
+      } catch {
+        // Ignore transient Windows EBUSY/EPERM on locked SQLite handles so sensitive credentials are always purged.
+      }
+    };
+    try {
+      cancelAllPendingSyncs();
+    } catch {}
+    try {
+      uninstallAntigravityIntegration();
+    } catch {}
+    try {
+      uninstallStatusLineTap();
+    } catch {}
+    try {
+      removeMasterConfig();
+    } catch {}
     const cfgDir = configBaseDir();
-    rmSync(join(cfgDir, 'memberships'), { recursive: true, force: true });
+    const hadHosts = existsSync(hostConfigPath()) || existsSync(hostsRegistryPath());
+
+    // 1. Delete sensitive credentials FIRST (including per-membership tokens) before touching SQLite lock DBs.
+    safeRm(join(cfgDir, 'client.json'));
+    safeRm(join(cfgDir, 'family-quota-auth.json'));
+    if (purgeHosts) {
+      safeRm(hostConfigPath());
+      safeRm(hostsRegistryPath());
+    }
+    const membershipsDir = join(cfgDir, 'memberships');
+    if (existsSync(membershipsDir)) {
+      try {
+        for (const entry of readdirSync(membershipsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const mSub = join(membershipsDir, entry.name);
+          for (const secretFile of ['client.json', 'last-payload.json', 'last-result.json', 'synced-hashes.json', 'account-ledger.json']) {
+            safeRm(join(mSub, secretFile));
+          }
+        }
+      } catch {}
+      safeRm(membershipsDir, { recursive: true, force: true });
+    }
+
+    // 2. Remove remaining caches, update artifacts, and lock DBs cleanly.
     for (const f of [
-      'client.json',
       'synced-hashes.json',
       'pending-buckets.json',
       'replay-totals.json',
@@ -1688,7 +1749,6 @@ async function main() {
       'lock-state.json',
       'last-version-reminder.json',
       'version-reminder.json',
-      'family-quota-auth.json',
       'scan-cache.json',
       'active-account.json',
       'auto-sync.json',
@@ -1697,19 +1757,21 @@ async function main() {
       'client-config.lock.db',
       'sync-schedule.json',
       'cloud-quota-backoff.json',
+      'quota-cache.json',
+      'statusline-chain.json',
       'quota-probe.json',
       'last-quota-probe.json',
       'last-master-push.json',
       'last-member-quota-push.json',
       'last-idle-coverage-push.json',
       'pricing-cache.json',
+      'update.lock',
+      'last-update.log',
+      'last-update-result.json',
     ]) {
-      rmSync(join(cfgDir, f), { force: true });
+      safeRm(join(cfgDir, f));
     }
-    const hadHosts = existsSync(hostConfigPath()) || existsSync(hostsRegistryPath());
     if (purgeHosts) {
-      rmSync(hostConfigPath(), { force: true });
-      rmSync(hostsRegistryPath(), { force: true });
       console.log('✓ Removed agy-family hook, /family skill, member credentials, and saved host admin keys.');
     } else {
       console.log('✓ Removed agy-family hook, /family skill, and local member credentials.');
@@ -1739,49 +1801,105 @@ async function main() {
     if (fromHook && existsSync(join(dirname(THIS_CLI_PATH), '..', '..', '..', '.git'))) {
       writeUpdateResult({ ok: false, reason: 'git-checkout' });
       console.error('Local git checkout detected; skipping npm global update.');
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
 
-    const activeLock = readActiveUpdateLock(home);
-    if (activeLock && activeLock.pid && activeLock.pid !== process.pid) {
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const tryAcquireUpdateLock = () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const fd = openSync(lockPath, 'wx', 0o600);
+          try {
+            writeSync(fd, `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`, null, 'utf8');
+          } finally {
+            closeSync(fd);
+          }
+          return true;
+        } catch (err) {
+          if (err?.code !== 'EEXIST') return false;
+          const activeLock = readActiveUpdateLock(home);
+          if (activeLock && activeLock.pid === process.pid) return true;
+          if (activeLock && activeLock.pid && activeLock.pid !== process.pid) return false;
+          try {
+            rmSync(lockPath, { force: true });
+          } catch {}
+        }
+      }
+      return false;
+    };
+
+    if (!tryAcquireUpdateLock()) {
       writeUpdateResult({ ok: false, reason: 'already-running' });
       console.log('Another agy-family update is already in progress.');
-      process.exit(fromHook ? 3 : 0);
+      process.exitCode = fromHook ? 3 : 0;
+      return;
     }
 
-    writeJsonAtomic(lockPath, { pid: process.pid, startedAt: Date.now() }, 0o600);
-    try {
-      console.log(`Updating agy-family (current v${CLI_VERSION}) via npm...`);
-      const npmCli = resolveNpmCliScript();
-      const installRes = npmCli
-        ? spawnSync(process.execPath, [npmCli, 'install', '-g', 'agy-family@latest'], {
-            stdio: 'inherit',
+    const npmEnv = {
+      ...process.env,
+      PATH: `${dirname(process.execPath)}${isWin ? ';' : ':'}${process.env.PATH || ''}`,
+    };
+    const npmCli = resolveNpmCliScript();
+    const runNpm = (npmArgs, extraOpts = {}) =>
+      npmCli
+        ? spawnSync(process.execPath, [npmCli, ...npmArgs], {
             windowsHide: true,
+            env: npmEnv,
+            ...extraOpts,
           })
-        : spawnSync(isWin ? 'npm.cmd' : 'npm', ['install', '-g', 'agy-family@latest'], {
-            stdio: 'inherit',
+        : spawnSync(isWin ? 'npm.cmd' : 'npm', npmArgs, {
             shell: isWin,
             windowsHide: true,
+            env: npmEnv,
+            ...extraOpts,
           });
+
+    try {
+      console.log(`Updating agy-family (current v${CLI_VERSION}) via npm...`);
+      const installRes = runNpm(['install', '-g', 'agy-family@latest'], { stdio: 'inherit' });
       if (installRes.status !== 0) {
-        writeUpdateResult({ ok: false, error: `npm exited with code ${installRes.status ?? 1}` });
-        console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on');
-        process.exit(installRes.status || 1);
+        // Avoid writing a generic "npm exited with code N" error when fromHook so the hook surfaces
+        // the real last npm diagnostic line from `last-update.log`.
+        writeUpdateResult({
+          ok: false,
+          exitCode: installRes.status ?? 1,
+          ...(installRes.error?.message ? { error: String(installRes.error.message) } : {}),
+        });
+        if (!fromHook) {
+          console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on');
+        }
+        process.exitCode = installRes.status || 1;
+        return;
       }
+
+      // Resolve the newly installed global CLI path (crucial when invoked via npx / pnpm / volta / alternate prefix).
+      let targetCliPath = THIS_CLI_PATH;
+      try {
+        const rootRes = runNpm(['root', '-g'], { encoding: 'utf8', timeout: 5_000 });
+        const globalRoot = String(rootRes.stdout || '').trim().split(/\r?\n/).find(Boolean) || '';
+        if (globalRoot) {
+          const candidate = join(globalRoot, 'agy-family', 'packages', 'cli', 'bin', 'agy-family.mjs');
+          if (existsSync(candidate)) targetCliPath = candidate;
+        }
+      } catch {}
+
       console.log('\nRefreshing Antigravity hooks & /family skill...');
-      const hookRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'hook', 'on'], {
+      const hookRes = spawnSync(process.execPath, [targetCliPath, 'hook', 'on'], {
         stdio: 'inherit',
         windowsHide: true,
+        env: npmEnv,
       });
       if (hookRes.status !== 0) {
-        installAntigravityIntegration({ executable: process.execPath, cliPath: THIS_CLI_PATH });
+        installAntigravityIntegration({ executable: process.execPath, cliPath: targetCliPath });
       }
 
       let toVersion = CLI_VERSION;
       try {
-        const verRes = spawnSync(process.execPath, [THIS_CLI_PATH, '--version'], {
+        const verRes = spawnSync(process.execPath, [targetCliPath, '--version'], {
           encoding: 'utf8',
           windowsHide: true,
+          env: npmEnv,
         });
         const detected = String(verRes.stdout || '').trim().replace(/^v/i, '');
         if (/^\d+\.\d+\.\d+$/.test(detected)) toVersion = detected;
@@ -1808,11 +1926,15 @@ async function main() {
           console.log('\nℹ No hosted Cloudflare board found locally (skipping --server deploy).');
         } else {
           console.log('\nUpgrading hosted Cloudflare Workers board...');
-          const depRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'deploy'], {
+          const depRes = spawnSync(process.execPath, [targetCliPath, 'deploy'], {
             stdio: 'inherit',
             windowsHide: true,
+            env: npmEnv,
           });
-          if (depRes.status !== 0) process.exit(depRes.status || 1);
+          if (depRes.status !== 0) {
+            process.exitCode = depRes.status || 1;
+            return;
+          }
         }
       } else if (hosted && !fromHook) {
         console.log('\nℹ Tip: To also upgrade your hosted cloud board, run "agy-family deploy" (or "agy-family update --server").');

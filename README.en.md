@@ -122,6 +122,8 @@ Usage syncs automatically after each turn, and you can use zero-token `/family` 
 - `/family audit` — inspect exact last uploaded JSON payload
 - `/family sync` · `agy-family update` · `agy-family uninstall` — manual sync / upgrade / uninstall
 
+> **Members bound to a Google account (Orca)**: Because Orca conversation databases do not record per-step account ownership and do not trigger CLI Stop hooks, bound-account mode **skips Orca usage by default** (even when a local OAuth token file matches your family email) so personal-account usage cannot mix in after mid-session switches. If you use Orca on a device **exclusively with your family account**, you can explicitly opt in via `agy-family trust-hosted on` (or one-shot `agy-family sync --trust-hosted`). Turning it off (`agy-family trust-hosted off`) clears queued Orca retries and replay baselines on the next sync while keeping already-stored history intact (`v0.7.12+` servers automatically perform a one-time odometer re-baseline on upgrade so default exclusion does not trigger false DB-deletion alerts). Other sources and unbound members are unaffected.
+
 ### 4. Let AI Deploy &amp; Manage for You (Agent Skill)
 
 Install into Antigravity / Claude Code / Codex / Cursor ([`skills/agy-family/SKILL.md`](./skills/agy-family/SKILL.md)):
