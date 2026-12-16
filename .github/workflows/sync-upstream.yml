@@ -26,5 +26,9 @@ jobs:
             echo "Already on $TAG or newer, nothing to do."
             exit 0
           fi
-          git merge "$TAG" --no-edit -X theirs
+          git merge --squash -X theirs "$TAG"
+          rm -rf .github/workflows
+          git checkout HEAD -- .github/workflows
+          git add -A
+          git commit -m "Merge tag '$TAG' (sync upstream release, keep fork workflows)"
           git push origin main
