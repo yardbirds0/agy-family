@@ -22,7 +22,9 @@ jobs:
           echo "Latest release: $TAG"
           git remote add upstream https://github.com/xy-tuoren/agy-family.git
           git fetch upstream --tags
-          if git merge-base --is-ancestor "$TAG" HEAD; then
+          CURRENT_VERSION=$(jq -r '.version // empty' package.json 2>/dev/null || true)
+          echo "Current version: $CURRENT_VERSION"
+          if [ "$CURRENT_VERSION" = "${TAG#v}" ] || git log --format=%s | grep -Fx "Merge tag '$TAG' (sync upstream release, keep fork workflows)" >/dev/null || git merge-base --is-ancestor "$TAG" HEAD; then
             echo "Already on $TAG or newer, nothing to do."
             exit 0
           fi
@@ -30,5 +32,9 @@ jobs:
           rm -rf .github/workflows
           git checkout HEAD -- .github/workflows
           git add -A
+          if git diff --cached --quiet; then
+            echo "No changes after merging $TAG, nothing to do."
+            exit 0
+          fi
           git commit -m "Merge tag '$TAG' (sync upstream release, keep fork workflows)"
           git push origin main
