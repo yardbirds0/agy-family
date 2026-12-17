@@ -2,6 +2,18 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.18] - 2026-12-17
+
+- Fixed [#39](https://github.com/xy-tuoren/agy-family/issues/39) via PR [#40](https://github.com/xy-tuoren/agy-family/pull/40) (plus Round-2 hardening): isolated `master.json` v2 bindings per normalized board URL so one admin can manage multiple independent family boards with distinct master accounts without silent overwrites, cross-board quota misrouting, or dual-device pending-refresh claim races.
+- Added strict URL validation across `host link` / `master` commands, safe explicit target selection (`host unlink --group`, `master sync --group|--all`, `master unlink --group|--legacy|--all`, duplicate `boardTitle` ambiguity checks, and numeric index disambiguation), per-host `statusline` / `Stop` sequential batching & independent throttles, and unified lock-ordered commits (`client-config` → `quota-profiles` → `quota-cache`) with fail-closed `SQLITE_BUSY` handling and Windows `renameFileAtomic` retries.
+- Kept full backwards compatibility for existing single-board v1 `master.json` setups (auto-pinning on first sync, top-level mirror tracking the active host only, freezing ambiguous multi-host legacy entries safely) and cleaned up unreferenced `quota-profiles/` + `quota-cache.json` slots on replacement, unlink, and same-board `join --force`.
+
+## [0.7.17] - 2026-12-17
+
+- Fixed [#35](https://github.com/xy-tuoren/agy-family/issues/35) via PR [#36](https://github.com/xy-tuoren/agy-family/pull/36) (plus boundary hardening): each weekly pool (`gemini-weekly` / `3p-weekly`) now retains one internal trusted prior-cycle reference rate (`quota_pool_changes.baseline_json`, D1 migration `0021_weekly_pool_baseline.sql`) so new-cycle drops before first full-family coverage are isolated into `pendingCoveragePct` rather than inflating synced members' provisional share (~2× on Ultra).
+- Hardened weekly baseline watermarks and invalidation: resetless `100%` idle readings no longer carry prior-week rolling spend into `covered_usd` (and pre-existing rows self-heal on first drop), `pricingCache` rate changes and `#34` retroactive fork re-baselines invalidate stale baselines, concurrent earlier coverage checkpoints no longer block newer rebound/tier-switch invalidations, synthetic new-cycle starts suppress `acute` lag snapshots consistently, and adjacent-cycle matching tolerates upstream reset jitter and DST spring-forward (`-75m`).
+- Improved Windows ConPTY background quota probe reliability by expanding the `win32` `hardKill` headroom (`+10s`) for PowerShell + C# `Add-Type` compilation under heavy CPU/Defender contention.
+
 ## [0.7.16] - 2026-12-16
 
 - Improved the Upgrade modal Deploy Hook shortcut ("去配置 Hook →" / "Edit"): deterministically opens the Rules tab, expands Advanced Settings, scrolls to the Deploy Hook URL field, focuses and selects the input (including immediately after unlocking Admin), and adds a direct Edit shortcut when a Deploy Hook is already configured.

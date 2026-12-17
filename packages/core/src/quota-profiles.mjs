@@ -1,11 +1,11 @@
 // Each directory is a private home for the official agy. Only agy handles
 // its OAuth files. Our index stores a masked label and a random directory ID.
 import { randomBytes } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { maskEmailHint, normalizeSha256Hex } from './account.mjs';
-import { loadSqliteSync } from './quiet-sqlite-warning.mjs';
+import { renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 
 const profileId = /^session-[a-f0-9]{32}$/;
 const indexFile = /^[a-f0-9]{64}\.json$/;
@@ -32,17 +32,18 @@ function rootFor(home, create = false) {
 
 // Serialize only the short index changes across CLI processes. No browser,
 // network or child process runs while holding the lock.
+export function withQuotaProfileLock(home = homedir(), action, opts = { busyTimeoutMs: 5000, busyRetries: 0 }) {
+  const parent = join(home, '.config', 'agy-family');
+  if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile path.');
+  const file = join(parent, 'quota-profiles.lock.db');
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile lock.');
+  return withSqliteFileLock(file, action, opts);
+}
+
 function mutateIndex(root, action) {
   const file = root + '.lock.db';
   if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile lock.');
-  const { DatabaseSync } = loadSqliteSync();
-  const db = new DatabaseSync(file);
-  try {
-    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
-    return action();
-  } finally {
-    db.close();
-  }
+  return withSqliteFileLock(file, action, { busyTimeoutMs: 5000, busyRetries: 0 });
 }
 
 export function discardProfileDir(dir) {
@@ -154,7 +155,7 @@ export function publishQuotaProfile(home, pending, account) {
     const temp = join(root, pending.id + '.tmp');
     try {
       writeFileSync(temp, JSON.stringify(record) + '\n', { mode: 0o600, flag: 'wx' });
-      renameSync(temp, join(root, hash + '.json'));
+      renameFileAtomic(temp, join(root, hash + '.json'));
     } catch (err) {
       rmSync(temp, { force: true });
       throw err;
