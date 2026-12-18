@@ -2,48 +2,14 @@
 // and shared SQL upsert helpers for server-core.
 
 import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
+import { AGY_FAMILY_VERSION, RECENT_CLIENT_VERSIONS } from '../../core/src/version.mjs';
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.18';
-export const RECENT_CLIENT_VERSIONS = [
-  '0.7.18',
-  '0.7.17',
-  '0.7.16',
-  '0.7.15',
-  '0.7.14',
-  '0.7.13',
-  '0.7.12',
-  '0.7.11',
-  '0.7.10',
-  '0.7.9',
-  '0.7.8',
-  '0.7.7',
-  '0.7.6',
-  '0.7.5',
-  '0.7.4',
-  '0.7.3',
-  '0.7.2',
-  '0.7.1',
-  '0.7.0',
-  '0.6.62',
-  '0.6.61',
-  '0.6.60',
-  '0.6.59',
-  '0.6.58',
-  '0.6.57',
-  '0.6.56',
-  '0.6.55',
-  '0.6.54',
-  '0.6.53',
-  '0.6.52',
-  '0.6.51',
-  '0.6.50',
-  '0.6.49',
-  '0.6.48',
-  '0.6.45',
-  '0.6.40',
-];
+export const SERVER_VERSION = AGY_FAMILY_VERSION;
+export { RECENT_CLIENT_VERSIONS };
 export const MAX_DEVICES_PER_MEMBER = 8;
+// Synthetic device_id holding historical usage buckets preserved after an admin removes a device.
+export const ARCHIVED_DEVICE_ID = '__removed__';
 
 export function normalizeMinClientVersionSetting(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -252,8 +218,9 @@ export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = tru
   };
   if (allowCors) {
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key';
-    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key, If-None-Match';
+    headers['Access-Control-Allow-Methods'] = 'GET, HEAD, POST, OPTIONS';
+    headers['Access-Control-Expose-Headers'] = 'ETag';
   }
   if (isNullBody) {
     return new Response(null, { status, headers });
@@ -265,7 +232,10 @@ export function adminJsonRes(body, status = 200, extraHeaders = {}) {
   return jsonRes(body, status, extraHeaders, { allowCors: false });
 }
 
-export function htmlRes(html, status = 200) {
+export function htmlRes(html, status = 200, { externalAssets = false } = {}) {
+  const csp = externalAssets
+    ? "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    : "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   return new Response(html, {
     status,
     headers: {
@@ -274,8 +244,7 @@ export function htmlRes(html, status = 200) {
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
-      'Content-Security-Policy':
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'Content-Security-Policy': csp,
     },
   });
 }
@@ -421,8 +390,8 @@ export async function runBatchRead(db, statements = []) {
 }
 
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
-  (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at, downgraded_at, retired_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
  ON CONFLICT (member_id, device_id)
  DO UPDATE SET
    platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE member_devices.platform END,
@@ -431,7 +400,34 @@ export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
    last_ip = CASE WHEN excluded.last_ip != '' AND excluded.last_ip != 'local' THEN excluded.last_ip ELSE COALESCE(member_devices.last_ip, excluded.last_ip) END,
    last_country = CASE WHEN excluded.last_country != '' THEN excluded.last_country ELSE member_devices.last_country END,
    last_city = CASE WHEN excluded.last_city != '' THEN excluded.last_city ELSE member_devices.last_city END,
-   last_seen_at = excluded.last_seen_at`;
+   last_seen_at = excluded.last_seen_at,
+   downgraded_at = COALESCE(member_devices.downgraded_at, excluded.downgraded_at),
+   retired_at = NULL`;
+
+// Keep one row per scope. A late Claude measurement may be newer for Claude
+// even when a newer Gemini write has already advanced the row's observed_at.
+const quotaColumns = QUOTA_WINDOWS.flatMap(({ column }) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => column + '_' + suffix));
+const quotaFields = ['scope', 'member_id', 'account_label', 'plan_tier', ...quotaColumns, 'source', 'observed_at', 'updated_at'];
+const newerQuotaRow = "(excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual')";
+const windowGuards = QUOTA_WINDOWS.map(({ column }) =>
+  `(excluded.${column}_pct IS NOT NULL AND (subscription_quotas.${column}_pct IS NULL
+    OR excluded.${column}_observed_at >= COALESCE(subscription_quotas.${column}_observed_at, subscription_quotas.observed_at)
+    OR excluded.source = 'manual'))`);
+const windowUpdates = QUOTA_WINDOWS.flatMap(({ column }, i) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => {
+    const key = column + '_' + suffix;
+    // Freeze the old row metadata before a partial upload changes its shared fields.
+    const legacy = {
+      observed_at: 'subscription_quotas.observed_at',
+      provider: `CASE WHEN subscription_quotas.source IN ('manual','${QUOTA_SOURCES.join("','")}') THEN subscription_quotas.source ELSE 'sync' END`,
+      verified: "CASE WHEN subscription_quotas.source = 'sync-unbound' THEN 0 ELSE 1 END",
+    }[suffix];
+    const previous = legacy
+      ? `CASE WHEN subscription_quotas.${column}_pct IS NOT NULL THEN COALESCE(subscription_quotas.${key}, ${legacy}) END`
+      : 'subscription_quotas.' + key;
+    return `${key} = CASE WHEN ${windowGuards[i]} THEN excluded.${key} ELSE ${previous} END`;
+  }));
 
 // Keep one row per scope. A late Claude measurement may be newer for Claude
 // even when a newer Gemini write has already advanced the row's observed_at.

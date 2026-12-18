@@ -10,20 +10,22 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { readJsonSafe, writeJsonAtomic } from '../../core/src/fs-json.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from '../../core/src/invite.mjs';
 import {
   reconcileMasterBeforeHostAdd,
   reconcileMasterBeforeHostRemove,
-  renameFileAtomic,
   syncMasterActiveMirror,
   updateMasterBindingHostId,
 } from '../../core/src/quota.mjs';
+import { AGY_FAMILY_VERSION } from '../../core/src/version.mjs';
 import { withClientConfigLock } from './pending-sync.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -106,47 +108,12 @@ function normalizeHostEntry(raw) {
 }
 
 function writeJsonPrivate(filePath, data) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (dir.endsWith(join('.config', 'agy-family'))) {
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Ignore on platforms without POSIX chmod semantics.
-    }
-  }
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    // Ignore on platforms without POSIX chmod semantics.
-  }
-  try {
-    renameFileAtomic(tmpPath, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {}
-    throw err;
-  }
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    // Ignore on platforms without POSIX chmod semantics.
-  }
-  return filePath;
+  return writeJsonAtomic(filePath, data, 0o600);
 }
 
 export function readHostConfig({ home = homedir() } = {}) {
-  const p = hostConfigPath(home);
-  try {
-    if (!existsSync(p)) return null;
-    const parsed = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readJsonSafe(hostConfigPath(home));
+  return parsed && typeof parsed === 'object' ? parsed : null;
 }
 
 export function writeHostConfig(data, { home = homedir() } = {}) {
@@ -688,7 +655,7 @@ export async function deployToCloudflare({
   adminKey = '',
   rotateKey = false,
   dryRun = false,
-  version = '0.2.8',
+  version = AGY_FAMILY_VERSION,
   execFn = createDefaultWranglerRunner(),
   fetchFn = globalThis.fetch,
   log = console.log,
@@ -791,9 +758,19 @@ export async function deployToCloudflare({
 
     log('3/5 Applying D1 database migrations...');
     const migRes = execFn(['d1', 'migrations', 'apply', 'DB', '--remote', '--force'], { cwd: stageDir });
+    let deferredRuntimeMigrationSync = false;
     if (migRes.status !== 0) {
-      const detail = `${migRes.stdout}\n${migRes.stderr}`.trim().slice(0, 500);
-      throw new Error(`D1 migration failed: ${detail}`);
+      const fullDetail = `${migRes.stdout}\n${migRes.stderr}`.trim();
+      if (/duplicate column name/i.test(fullDetail)) {
+        // Prior Web Deploy Hook / Workers Builds runs `wrangler deploy` without `d1 migrations apply`,
+        // causing the Worker's runtime `ensureSchemaVersioned()` to add the new columns before Wrangler's
+        // `d1_migrations` ledger recorded them. Defer full schema verification to the newly deployed Worker's
+        // `/health` probe and then reconcile `d1_migrations` so subsequent CLI deploys stay clean.
+        deferredRuntimeMigrationSync = true;
+        log('    Runtime auto-migration detected on D1; verifying schema on Worker boot & syncing migration ledger...');
+      } else {
+        throw new Error(`D1 migration failed: ${fullDetail.slice(0, 500)}`);
+      }
     }
 
     // Step 4/5: Deploy Worker first (so brand-new Workers exist before `secret put`)
@@ -806,6 +783,68 @@ export async function deployToCloudflare({
     const deployedUrl = parseDeployedWorkerUrl(deployOut) || String(existing.url || '').replace(/\/+$/, '');
     if (!deployedUrl) {
       throw new Error('Worker deployed, but could not parse the deployed *.workers.dev URL from Wrangler output.');
+    }
+
+    if (deferredRuntimeMigrationSync) {
+      const targetVersion = String(version || AGY_FAMILY_VERSION).replace(/^v/i, '').trim();
+      let verifiedHealth = false;
+      let lastHealthReason = 'unreachable';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const healthRes = await fetchFn(`${normalizeBaseUrl(deployedUrl)}/health`, {
+            method: 'GET',
+            redirect: 'error',
+            signal: controller.signal,
+          });
+          if (!healthRes?.ok) {
+            lastHealthReason = `HTTP ${healthRes?.status ?? 'unreachable'}`;
+          } else {
+            let healthJson = null;
+            try {
+              healthJson = await healthRes.json();
+            } catch {}
+            const liveVer = healthJson?.version ? String(healthJson.version).replace(/^v/i, '').trim() : '';
+            if (healthJson?.ok === true && (!liveVer || !targetVersion || liveVer === targetVersion)) {
+              verifiedHealth = true;
+              break;
+            }
+            lastHealthReason = liveVer
+              ? `warm isolate still serving v${liveVer} (expected v${targetVersion})`
+              : 'invalid /health payload';
+          }
+        } catch (err) {
+          lastHealthReason = err?.message || String(err);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+      if (!verifiedHealth) {
+        throw new Error(
+          `Worker deployed to ${deployedUrl}, but runtime D1 schema verification failed (${lastHealthReason}).`,
+        );
+      }
+      const migDir = join(stageDir, 'packages', 'worker', 'migrations');
+      const migFiles = existsSync(migDir)
+        ? readdirSync(migDir)
+            .filter((name) => /^[0-9]{4}_[A-Za-z0-9_]+\.sql$/.test(name))
+            .sort()
+        : [];
+      if (migFiles.length > 0) {
+        const valuesSql = migFiles.map((n) => `('${n}')`).join(', ');
+        const syncSql =
+          'CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL); ' +
+          `INSERT OR IGNORE INTO d1_migrations (name) VALUES ${valuesSql};`;
+        const syncRes = execFn(['d1', 'execute', 'DB', '--remote', '--command', syncSql], { cwd: stageDir });
+        if (syncRes.status !== 0) {
+          const syncDetail = `${syncRes.stdout}\n${syncRes.stderr}`.trim().slice(0, 400);
+          throw new Error(`Failed to reconcile D1 migration ledger: ${syncDetail}`);
+        }
+      }
     }
 
     // Step 5/5: Set AGY_FAMILY_ADMIN_KEY secret (on first deploy / explicit key / rotate) + warm up models.dev 3-tier pricing

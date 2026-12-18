@@ -13,9 +13,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { estimateUsageUsd } from './pricing.mjs';
+import { writeJsonAtomic } from './fs-json.mjs';
 import { loadSqliteAsync, loadSqliteSync } from './quiet-sqlite-warning.mjs';
 import { decodeCredentialJson, readAntigravitySystemCredentialSecret } from './system-credential.mjs';
-import { readSqliteFileWithWal } from './wal.mjs';
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EMAIL_BASIC_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -81,27 +81,7 @@ export function extractEmailFromHookPayload(payload) {
 }
 
 function writeAccountCacheAtomic(cacheFile, data) {
-  mkdirSync(dirname(cacheFile), { recursive: true });
-  const tmpFile = `${cacheFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(tmpFile, 0o600);
-  } catch {
-    // Ignore chmod errors on non-POSIX filesystems.
-  }
-  try {
-    renameSync(tmpFile, cacheFile);
-  } catch {
-    try {
-      rmSync(tmpFile, { force: true });
-    } catch {}
-    writeFileSync(cacheFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  }
-  try {
-    chmodSync(cacheFile, 0o600);
-  } catch {
-    // Ignore chmod errors on non-POSIX filesystems.
-  }
+  writeJsonAtomic(cacheFile, data, 0o600);
 }
 
 export function writeActiveAccountCache(
@@ -487,15 +467,43 @@ export function extractEmailFromIdeStateValues(readValue) {
   return '';
 }
 
+const ideStateMemo = new Map();
+
+function readIdeStateFingerprint(dbPath) {
+  try {
+    const st = statSync(dbPath);
+    let walMtimeMs = 0;
+    let walSize = 0;
+    try {
+      const wst = statSync(`${dbPath}-wal`);
+      walMtimeMs = wst.mtimeMs;
+      walSize = wst.size;
+    } catch {}
+    return `${st.mtimeMs}:${st.size}:${walMtimeMs}:${walSize}`;
+  } catch {
+    return '';
+  }
+}
+
 export function readEmailFromIdeStateDbSync(dbPath) {
   if (!dbPath || !existsSync(dbPath)) return '';
+  const fp = readIdeStateFingerprint(dbPath);
+  if (fp) {
+    const hit = ideStateMemo.get(dbPath);
+    if (hit && hit.fp === fp) return hit.email;
+  }
   let db;
   try {
     const { DatabaseSync } = loadSqliteSync();
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
     const rows = db.prepare(IDE_STATE_AUTH_QUERY).all();
     const byKey = new Map(rows.map((r) => [String(r?.key || ''), r?.value]));
-    return extractEmailFromIdeStateValues((key) => byKey.get(key));
+    const email = extractEmailFromIdeStateValues((key) => byKey.get(key));
+    if (fp) {
+      if (ideStateMemo.size >= 32) ideStateMemo.clear();
+      ideStateMemo.set(dbPath, { fp, email });
+    }
+    return email;
   } catch {
     return '';
   } finally {
@@ -507,6 +515,11 @@ export function readEmailFromIdeStateDbSync(dbPath) {
 
 export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
   if (!dbPath || !existsSync(dbPath)) return '';
+  const fp = !sqlJsModule ? readIdeStateFingerprint(dbPath) : '';
+  if (fp) {
+    const hit = ideStateMemo.get(dbPath);
+    if (hit && hit.fp === fp) return hit.email;
+  }
   try {
     const { DatabaseSync } = await loadSqliteAsync();
     const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
@@ -514,6 +527,10 @@ export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
       const rows = db.prepare(IDE_STATE_AUTH_QUERY).all();
       const byKey = new Map(rows.map((r) => [String(r?.key || ''), r?.value]));
       const email = extractEmailFromIdeStateValues((key) => byKey.get(key));
+      if (fp) {
+        if (ideStateMemo.size >= 32) ideStateMemo.clear();
+        ideStateMemo.set(dbPath, { fp, email });
+      }
       if (email) return email;
     } finally {
       try {
@@ -527,6 +544,7 @@ export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
   if (sqlJsModule && typeof sqlJsModule.Database === 'function') {
     let db;
     try {
+      const { readSqliteFileWithWal } = await import('./wal.mjs');
       const bytes = readSqliteFileWithWal(dbPath);
       db = new sqlJsModule.Database(bytes);
       const res = db.exec(IDE_STATE_AUTH_QUERY);

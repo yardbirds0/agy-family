@@ -8,6 +8,7 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AGY_FAMILY_VERSION,
   buildSyncPayload,
   claimAutoSyncSlot,
   detectLocalActiveAccountHash,
@@ -61,7 +62,15 @@ import {
 import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { openUrlInSystemBrowser } from '../src/browser.mjs';
-import { drainPendingSync, wakePendingSync, withClientConfigLock, withClientSyncLock } from '../src/pending-sync.mjs';
+import {
+  clearLastSyncError,
+  drainPendingSync,
+  recordLastSyncError,
+  wakePendingSync,
+  withClientConfigLock,
+  withClientSyncLock,
+} from '../src/pending-sync.mjs';
+import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from '../src/doctor.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import {
   assertCurrentClient,
@@ -88,7 +97,6 @@ import {
   writeLockStateFromSyncResult,
 } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
-import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
   configureMasterStopHook,
   detectHookSurface,
@@ -122,7 +130,7 @@ import {
   promptText,
 } from '../src/prompt.mjs';
 
-const CLI_VERSION = '0.7.18';
+const CLI_VERSION = AGY_FAMILY_VERSION;
 const THIS_CLI_PATH = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(THIS_CLI_PATH), '..', '..', '..');
 
@@ -320,6 +328,7 @@ One CLI for both joining a Google Family Group and hosting your own family group
 
 Overview & Quick Access:
   agy-family ls [--offline] [--json]            List all hosted & joined family groups, active Google account, members & hook status
+  agy-family doctor [--offline] [--json]        Diagnose runtime, hooks, statusLine chain, SQLite conversation DBs, sync queue & board health
   agy-family login [--status]                   Optional separate Google sign-in for quota across account switches
   agy-family logout [--email <address>|--all]   Remove a saved quota sign-in without changing the IDE
   agy-family open [group] [--joined] [--link] [--readonly] [--ttl 60]
@@ -355,6 +364,8 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
+  agy-family backup [--out file.sqlite] [--db path | --url <url> --admin-key <key>]
+                                                Create a consistent WAL-safe SQLite snapshot locally or from a self-hosted server
 
 Privacy guarantee:
   Only read-only numeric SQLite metadata (hour bucket, model, token counts, est. USD) is scanned.
@@ -799,7 +810,10 @@ async function uploadUsage({
     return null;
   }
 
-  writePrivateJson(scanCachePath(home, cfg), scan.nextCache);
+  const cacheFile = scanCachePath(home, cfg);
+  if (scan.cacheDirty !== false || !existsSync(cacheFile)) {
+    writeJsonAtomic(cacheFile, scan.nextCache, { mode: 0o600, pretty: false });
+  }
   if (!cfg.url || !cfg.token) {
     throw new Error('Not joined to any family group yet. Run: agy-family join <agyfam://join?...>');
   }
@@ -823,9 +837,11 @@ async function uploadUsage({
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
+    recordLastSyncError({ home, stateDir, error: err?.message || String(err), code: err?.code || '' });
     throw err;
   }
   checkSession();
+  clearLastSyncError({ home, stateDir });
   const localSavedAt = Date.now();
   writePrivateJson(lastResultPath(home, cfg), { ...res, localSavedAt });
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
@@ -1460,8 +1476,8 @@ async function main() {
     !(cmd === 'sync' && args.includes('--dry-run')) &&
     !args.includes('--no-probe') &&
     !(cmd === 'master' && ['unlink', 'clear', 'remove'].includes(String(args[1] || '').toLowerCase())) &&
-    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
-    !(cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'pre-invocation'))
+    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
+    cmd !== 'hook-run'
   ) {
     try {
       if (inspectAntigravityIntegration().hookEnabled) {
@@ -1493,6 +1509,28 @@ async function main() {
 
   if (cmd === '--version' || cmd === '-v') {
     console.log(CLI_VERSION);
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const parsed = validateCommandArgs(args.slice(1), {
+      boolFlags: new Set(['--json', '--offline']),
+      command: 'doctor',
+    });
+    if (parsed.positional.length > 0) {
+      throw new Error(`Unexpected positional argument for "doctor": ${parsed.positional[0]}.`);
+    }
+    const report = await runFamilyDoctor({
+      home: homedir(),
+      offline: parsed.bools.has('--offline'),
+      inspectIntegration: inspectAntigravityIntegration,
+    });
+    if (parsed.bools.has('--json')) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    if (report.status === 'error') process.exit(1);
     return;
   }
 
@@ -1980,6 +2018,7 @@ async function main() {
           usageSince: mCfgItem.usageSince ?? null,
           deviceId: mCfgItem.deviceId || '',
           fetchError: joinedFetchError,
+          lastSyncError: resolveActiveSyncError(homedir(), resolveMembershipStateDir(homedir(), mCfgItem)),
         };
       }),
     );
@@ -2116,6 +2155,7 @@ async function main() {
         }
         if (ji.deviceId) console.log(`${pad}设备ID : ${ji.deviceId}`);
         if (ji.fetchError) console.log(`${pad}状态   : 无法连接 (${ji.fetchError})`);
+        if (ji.lastSyncError?.message) console.log(`${pad}同步告警 : ⚠ 最近后台同步失败 (${ji.lastSyncError.message})`);
       }
     }
 
@@ -3819,6 +3859,77 @@ async function main() {
     return;
   }
 
+  if (cmd === 'backup') {
+    const outFlag = readFlag(args, '--out') || readFlag(args, '-o');
+    const dbFlag = readFlag(args, '--db');
+    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host') || '';
+    const urlFlag = readFlag(args, '--url') || '';
+    const keyFlag = readFlag(args, '--admin-key') || '';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outPath = resolve(outFlag || `agy-family-backup-${stamp}.sqlite`);
+
+    if (dbFlag) {
+      const srcPath = resolve(dbFlag);
+      if (!existsSync(srcPath)) {
+        console.error(`Error: Local SQLite database not found: ${srcPath}`);
+        process.exit(1);
+      }
+      const { createSqliteAdapter } = await import('../../server-node/src/db-sqlite.mjs');
+      const adapter = createSqliteAdapter(srcPath);
+      try {
+        await adapter.backupTo(outPath);
+      } finally {
+        adapter.close();
+      }
+      console.log(`✓ Saved consistent WAL-safe SQLite backup to: ${outPath}`);
+      return;
+    }
+
+    const hostCfg = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
+    if (groupSelector && !hostCfg) {
+      console.error(formatHostSelectorError(groupSelector));
+      process.exit(1);
+    }
+    const resolvedUrl = urlFlag || hostCfg?.url || '';
+    const resolvedKey =
+      keyFlag ||
+      savedBoardCredentials(resolvedUrl, { host: hostCfg }).adminKey ||
+      (!urlFlag && !groupSelector ? process.env.AGY_FAMILY_ADMIN_KEY : '');
+    if (!resolvedUrl || !resolvedKey) {
+      console.error(
+        'Error: Provide --db <local-sqlite-path> OR admin credentials (--url / --admin-key or a linked host via "agy-family host link").',
+      );
+      process.exit(1);
+    }
+    const targetUrl = `${normalizeBaseUrl(resolvedUrl)}/api/admin/backup.sqlite`;
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      headers: { 'X-Admin-Key': resolvedKey },
+      redirect: 'error',
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) msg = errJson.error;
+      } catch {}
+      console.error(`Error: Backup failed (${msg})`);
+      process.exit(1);
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const { chmodSync, writeFileSync } = await import('node:fs');
+    mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${outPath}.${process.pid}.tmp`;
+    writeFileSync(tmpPath, bytes, { mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {}
+    const { renameFileAtomic } = await import('../../core/src/quiet-sqlite-warning.mjs');
+    renameFileAtomic(tmpPath, outPath);
+    console.log(`✓ Downloaded consistent SQLite backup (${bytes.length} bytes) to: ${outPath}`);
+    return;
+  }
+
   if (cmd === 'serve') {
     const portStr = readFlag(args, '--port');
     const hostStr = readFlag(args, '--host');
@@ -3826,7 +3937,9 @@ async function main() {
     const keyStr = readFlag(args, '--admin-key');
     const titleStr = readFlag(args, '--title');
     const publicUrlStr = readFlag(args, '--public-url');
+    const { startNodeServer } = await import('../../server-node/src/server.mjs');
     const inst = await startNodeServer({
+      installSignalHandlers: true,
       ...(portStr ? { port: Number(portStr) } : {}),
       ...(hostStr ? { host: hostStr } : {}),
       ...(dbStr ? { dbPath: dbStr } : {}),

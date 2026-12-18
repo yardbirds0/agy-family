@@ -3,6 +3,7 @@ import { USAGE_SOURCES } from '../../core/src/usage-sources.mjs';
 // Framework-free Web Standard Fetch API server shared across Cloudflare Workers (D1)
 // and Docker / Node.js (built-in node:sqlite).
 
+import { sha256Hex } from './crypto.mjs';
 import {
   HttpError,
   htmlRes,
@@ -17,7 +18,7 @@ import { handleAdminRoute } from './routes/admin.mjs';
 import { createAuthHelpers, handleAuthRoute } from './routes/auth.mjs';
 import { handleSyncRoute } from './routes/sync.mjs';
 import { checkLatestRelease } from './release-check.mjs';
-import { ensureSchemaVersioned } from './schema.mjs';
+import { ensureSchemaVersioned, pruneStaleRecords } from './schema.mjs';
 import {
   buildBoardCsv,
   buildBoardPayload,
@@ -29,7 +30,28 @@ import {
   resolveFamilyQuotas,
   syncServerPricingCache,
 } from './stats.mjs';
-import { FAVICON_SVG, renderDashboardHtml } from './ui.mjs';
+import { FAVICON_SVG, renderDashboardCss, renderDashboardHtml, renderDashboardJs } from './ui.mjs';
+
+function ifNoneMatchHits(request, etag) {
+  const raw = request.headers.get('if-none-match');
+  if (!raw || !etag) return false;
+  const target = etag.replace(/^W\//i, '').trim();
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .some((part) => part === '*' || part.replace(/^W\//i, '').trim() === target);
+}
+
+async function computeBoardEtag(payload, now) {
+  const bucket30s = Math.floor(now / 30_000);
+  const canonical = JSON.stringify(payload, (key, val) => {
+    if (key === 'generatedAt' || key === 'endMs' || key === 'windowEndMs') return bucket30s;
+    if (typeof val === 'number' && key.endsWith('ResetInMs')) return Math.floor(val / 60_000);
+    return val;
+  });
+  const digest = await sha256Hex(canonical);
+  return `W/"agf-${digest.slice(0, 24)}"`;
+}
 
 export { SERVER_VERSION };
 
@@ -59,6 +81,8 @@ export function createApp({
   return async function fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
+    const isHead = request.method === 'HEAD';
+    const isGetOrHead = request.method === 'GET' || isHead;
     const reqIsHttps = isHttpsRequest(request, url, publicBaseUrl);
     const withTransportHeaders = (res) => {
       if (reqIsHttps && res && res.headers && !res.headers.has('Strict-Transport-Security')) {
@@ -67,6 +91,9 @@ export function createApp({
         } catch {
           // Ignore immutable header sets on synthetic responses.
         }
+      }
+      if (isHead && res && res.body !== null) {
+        return new Response(null, { status: res.status, headers: res.headers });
       }
       return res;
     };
@@ -92,13 +119,13 @@ export function createApp({
 
     const handleRequest = async () => {
       // Health check
-      if (request.method === 'GET' && path === '/health') {
+      if (isGetOrHead && path === '/health') {
         return jsonRes({ ok: true, version: serverVersion, runtime, time: now });
       }
 
       // Lightweight isolate-cached latest release check (zero D1 writes)
-      if (request.method === 'GET' && path === '/api/release/latest') {
-        const settings = await loadSettings(db, envDefaults);
+      if (isGetOrHead && path === '/api/release/latest') {
+        const settings = await loadSettings(db, envDefaults, { includePricing: false });
         const access = await auth.requireBoardAccess(request, url, settings, now);
         if (!access.ok) return access.response;
         const force = url.searchParams.get('force') === '1' && Boolean(access.viewer?.isAdmin);
@@ -130,7 +157,7 @@ export function createApp({
       }
 
       // Favicon (SVG icon served at both /favicon.svg and /favicon.ico)
-      if (request.method === 'GET' && (path === '/favicon.svg' || path === '/favicon.ico')) {
+      if (isGetOrHead && (path === '/favicon.svg' || path === '/favicon.ico')) {
         return new Response(FAVICON_SVG, {
           status: 200,
           headers: {
@@ -141,17 +168,50 @@ export function createApp({
         });
       }
 
+      // Versioned immutable CSS & JS bundles (zero D1 reads!)
+      const assetMatch = isGetOrHead ? path.match(/^\/assets\/app\.([A-Za-z0-9._-]+)\.(css|js)$/) : null;
+      if (assetMatch) {
+        const reqVer = assetMatch[1];
+        const kind = assetMatch[2];
+        const cleanVer = String(serverVersion || SERVER_VERSION).replace(/^v/i, '').trim();
+        const etag = `W/"agf-${kind}-${cleanVer}"`;
+        const cacheControl = reqVer === cleanVer ? 'public, max-age=31536000, immutable' : 'no-cache';
+        const baseHeaders = {
+          ETag: etag,
+          Vary: 'Accept-Encoding',
+          'Cache-Control': cacheControl,
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (ifNoneMatchHits(request, etag)) {
+          return new Response(null, { status: 304, headers: baseHeaders });
+        }
+        const body = kind === 'css' ? renderDashboardCss() : renderDashboardJs({ serverVersion: cleanVer });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            'Content-Type': kind === 'css' ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+          },
+        });
+      }
+
       const authRes = await handleAuthRoute({ request, url, path, now, ctx });
       if (authRes) return authRes;
 
-      // Dashboard Shell HTML
-      if (request.method === 'GET' && path === '/') {
-        const settings = await loadSettings(db, envDefaults);
-        return htmlRes(renderDashboardHtml({ boardTitle: settings.boardTitle }));
+      // Dashboard Shell HTML (isolate-cached inline bundle by default; `?assets=external` enables external immutable bundles + strict script-src 'self')
+      if (isGetOrHead && path === '/') {
+        const settings = await loadSettings(db, envDefaults, { includePricing: false });
+        const useExternal = url.searchParams.get('assets') === 'external';
+        return htmlRes(
+          renderDashboardHtml({ boardTitle: settings.boardTitle, serverVersion, externalAssets: useExternal }),
+          200,
+          { externalAssets: useExternal },
+        );
       }
 
       // Board JSON
-      if (request.method === 'GET' && path === '/api/board') {
+      if (isGetOrHead && path === '/api/board') {
         const settings = await loadSettings(db, envDefaults);
         const access = await auth.requireBoardAccess(request, url, settings, now);
         if (!access.ok) return access.response;
@@ -166,7 +226,15 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
-        const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
+        const board = await buildBoardPayload(db, {
+          period,
+          from,
+          to,
+          source,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         const payload = { ...board, serverVersion, viewer: access.viewer };
         const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);
         if (effectiveMinClientVersion && access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId)) {
@@ -175,11 +243,16 @@ export function createApp({
             ...m, updateDeviceCount: reports.get(m.id).filter(d => ['blocked', 'update'].includes(d.status)).length,
           } : m);
         }
-        return jsonRes(payload, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
+        const etag = await computeBoardEtag(payload, now);
+        const allowCors = settings.boardAccessMode !== 'cli-only';
+        if (ifNoneMatchHits(request, etag)) {
+          return jsonRes(null, 304, { ETag: etag, Vary: 'Accept-Encoding' }, { allowCors });
+        }
+        return jsonRes(payload, 200, { ETag: etag, Vary: 'Accept-Encoding' }, { allowCors });
       }
 
       // Board CSV Settlement Export
-      if (request.method === 'GET' && path === '/api/board/export.csv') {
+      if (isGetOrHead && path === '/api/board/export.csv') {
         const settings = await loadSettings(db, envDefaults);
         const access = await auth.requireBoardAccess(request, url, settings, now);
         if (!access.ok) return access.response;
@@ -194,7 +267,15 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
-        const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
+        const board = await buildBoardPayload(db, {
+          period,
+          from,
+          to,
+          source,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         const csv = buildBoardCsv(board);
         const fileTag = period === 'custom' && board.window ? `${board.window.fromDate}_${board.window.toDate}` : period;
         return new Response(csv, {
@@ -211,7 +292,7 @@ export function createApp({
 
       // Per-Member Drill-Down Detail
       const boardMemberMatch = path.match(/^\/api\/board\/member\/([^/]+)$/);
-      if (request.method === 'GET' && boardMemberMatch) {
+      if (isGetOrHead && boardMemberMatch) {
         const settings = await loadSettings(db, envDefaults);
         const access = await auth.requireBoardAccess(request, url, settings, now);
         if (!access.ok) return access.response;
@@ -224,7 +305,14 @@ export function createApp({
           : from
             ? 'custom'
             : 'today';
-        const detail = await buildMemberDetailPayload(db, memberId, { period, from, to, envDefaults, now });
+        const detail = await buildMemberDetailPayload(db, memberId, {
+          period,
+          from,
+          to,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         if (!detail) return jsonRes({ error: 'Member not found.' }, 404, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
         const effectiveMin = resolveEffectiveMinClientVersion(settings.minClientVersion);
         if (access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId === memberId)) {
@@ -260,4 +348,11 @@ export function createApp({
   };
 }
 
-export { checkOfflineMembersAndAlert, evaluateQuotaProgress, getPeriodWindow, resolveFamilyQuotas, syncServerPricingCache };
+export {
+  checkOfflineMembersAndAlert,
+  evaluateQuotaProgress,
+  getPeriodWindow,
+  pruneStaleRecords,
+  resolveFamilyQuotas,
+  syncServerPricingCache,
+};

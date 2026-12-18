@@ -8,6 +8,7 @@ import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
 import {
   adminJsonRes,
   ALLOWED_SETTINGS_KEYS,
+  ARCHIVED_DEVICE_ID,
   buildSubscriptionQuotaParams,
   inferPublicOrigin,
   normalizeMinClientVersionSetting,
@@ -250,6 +251,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     const devicesByMember = new Map();
     for (const d of deviceRows || []) {
+      if (d.retired_at != null || d.device_id === ARCHIVED_DEVICE_ID) continue;
       const list = devicesByMember.get(d.member_id) || [];
       list.push({
         deviceId: d.device_id,
@@ -271,6 +273,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const versionDeviceCounts = new Map();
     const versionSet = new Set([SERVER_VERSION, ...RECENT_CLIENT_VERSIONS]);
     for (const d of deviceRows || []) {
+      if (d.retired_at != null || d.device_id === ARCHIVED_DEVICE_ID) continue;
       const ver = safeVersion(d.client_version);
       if (ver) {
         versionSet.add(ver);
@@ -521,9 +524,14 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       { sql: 'UPDATE members SET token_hash = ? WHERE id = ?', params: [tokenHash, id] },
       { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },
       { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
+      // Soft-retire active device slots on invite rotation (preserving client_version, downgraded_at,
+      // usage_buckets & device_odometers so weekly pool coverage doesn't stall and upgrade re-baselines
+      // can never be replayed) so a member who switched computers after hitting the 8-device cap can re-enroll.
+      { sql: 'UPDATE member_devices SET retired_at = ? WHERE member_id = ? AND retired_at IS NULL', params: [now, id] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ?', params: [id] },
     ]);
 
-    const settings = await loadSettings(db, envDefaults);
+    const settings = await loadSettings(db, envDefaults, { includePricing: false });
     const origin = inferPublicOrigin(request, publicBaseUrl);
     const inviteUri = encodeInviteUri({
       url: origin,
@@ -538,6 +546,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       member: { id: member.id, name: member.name, color: member.color, emailHint: member.email_hint || null },
       token,
       inviteUri,
+      clearedDevices: true,
     });
   }
 
@@ -592,6 +601,133 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }));
     if (stmts.length) await runBatchedWrites(db, stmts);
     return adminJsonRes({ ok: true, updated: stmts.length, pinnedSum: pinnedSums.total, pinnedSums });
+  }
+
+  const deviceMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/devices\/([^/]+)$/);
+  if (request.method === 'DELETE' && deviceMatch) {
+    const memberId = safeDecodeURIComponent(deviceMatch[1]).trim();
+    const deviceId = safeDecodeURIComponent(deviceMatch[2]).trim();
+    if (!memberId || !deviceId || deviceId.length > 64 || deviceId === ARCHIVED_DEVICE_ID) {
+      return adminJsonRes({ error: 'Invalid member or device ID.' }, 400);
+    }
+    const member = await db.get('SELECT id, name FROM members WHERE id = ?', [memberId]);
+    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
+
+    let body = {};
+    try {
+      body = (await readJsonBody(request)) || {};
+    } catch {
+      body = {};
+    }
+    const purgeParam = url.searchParams.get('purgeUsage');
+    const purgeUsage = purgeParam === '1' || purgeParam === 'true' || body?.purgeUsage === true;
+
+    const [devRows, covRows, verRows, odoRows, cntRows] = await runBatchRead(db, [
+      { sql: 'SELECT device_id, retired_at FROM member_devices WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_odometers WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT COUNT(*) AS cnt FROM usage_buckets WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+    ]);
+    const bucketCount = Number(cntRows?.[0]?.cnt) || 0;
+    const activeDevRow = devRows?.[0] && devRows[0].retired_at == null ? devRows[0] : null;
+    const hasDevice = Boolean(
+      activeDevRow ||
+        covRows?.length ||
+        verRows?.length ||
+        (purgeUsage ? odoRows?.length || bucketCount > 0 : !devRows?.length && (odoRows?.length || bucketCount > 0)),
+    );
+    if (!hasDevice) return adminJsonRes({ error: 'Device not found.' }, 404);
+
+    // Soft-retire in `member_devices` (`retired_at = now`) rather than rewriting `usage_buckets` to `__removed__`:
+    // 1. Default mode (`purgeUsage: false`) preserves 100% of historical usage in place with O(1) writes,
+    //    prevents 2x double-counting if the old machine syncs again before `leave`, and retains `client_version`
+    //    / `downgraded_at` / `device_odometers` anti-tamper watermarks.
+    // 2. `purgeUsage: true` deletes the device's `usage_buckets` & `device_odometers` and invalidates weekly
+    //    baselines, solo samples, and covered watermarks in the SAME atomic batch while keeping the tombstoned
+    //    `member_devices` row (`retired_at = now`) so downgrade watermarks stay intact.
+    const stmts = [
+      {
+        sql: `INSERT INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at, retired_at)
+              VALUES (?, ?, '', '', '', ?, ?, ?)
+              ON CONFLICT (member_id, device_id) DO UPDATE SET retired_at = excluded.retired_at`,
+        params: [memberId, deviceId, now, now, now],
+      },
+      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+    ];
+    if (purgeUsage) {
+      if (bucketCount > 0) {
+        stmts.push({
+          sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND device_id = ?',
+          params: [memberId, deviceId],
+        });
+      }
+      stmts.push({
+        sql: 'DELETE FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        params: [memberId, deviceId],
+      });
+    }
+    // Derive fallback active device metadata at commit time via correlated subqueries so a concurrent
+    // `/api/sync` from another remaining device can never be overwritten with a stale pre-read snapshot.
+    stmts.push({
+      sql: `UPDATE members
+            SET
+              last_client_kind = (
+                SELECT d.client_kind FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ? AND d.client_kind != ''
+                ORDER BY d.last_seen_at DESC LIMIT 1
+              ),
+              last_client_version = (
+                SELECT d.client_version FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ? AND d.client_version != ''
+                ORDER BY d.last_seen_at DESC LIMIT 1
+              ),
+              last_seen_at = COALESCE(
+                (
+                  SELECT d.last_seen_at FROM member_devices d
+                  WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ?
+                  ORDER BY d.last_seen_at DESC LIMIT 1
+                ),
+                CASE WHEN ? THEN NULL ELSE members.last_seen_at END
+              )
+            WHERE id = ?`,
+      params: [ARCHIVED_DEVICE_ID, ARCHIVED_DEVICE_ID, ARCHIVED_DEVICE_ID, purgeUsage ? 1 : 0, memberId],
+    });
+    if (purgeUsage && bucketCount > 0) {
+      await invalidateWeeklyBaselines(db, stmts, now);
+      let qpcCols = [];
+      let soloTables = new Set();
+      try {
+        qpcCols = (await db.all('PRAGMA table_info(quota_pool_changes)')) || [];
+      } catch {}
+      try {
+        const tblRows = await db.all(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('quota_solo_samples', 'quota_solo_baselines')",
+        );
+        soloTables = new Set((tblRows || []).map((r) => r?.name).filter(Boolean));
+      } catch {}
+      if (soloTables.has('quota_solo_samples')) {
+        stmts.push({ sql: 'DELETE FROM quota_solo_samples WHERE member_id = ?', params: [memberId] });
+      }
+      if (soloTables.has('quota_solo_baselines')) {
+        stmts.push({ sql: 'DELETE FROM quota_solo_baselines', params: [] });
+      }
+      if (qpcCols.some((c) => c.name === 'covered_pct')) {
+        stmts.push({ sql: 'UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL', params: [] });
+      }
+    }
+    await runBatchedWrites(db, stmts);
+    return adminJsonRes({
+      ok: true,
+      memberId,
+      deviceId,
+      deletedDeviceId: deviceId,
+      removed: true,
+      purgeUsage,
+      purgedBuckets: purgeUsage ? bucketCount : 0,
+      archivedBuckets: purgeUsage ? 0 : bucketCount,
+    });
   }
 
   const memberMatch = path.match(/^\/api\/admin\/members\/([^/]+)$/);
@@ -1207,6 +1343,31 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       targetHost,
       currentVersion: serverVersion,
       triggeredAt: now,
+    });
+  }
+
+  if (request.method === 'GET' && path === '/api/admin/backup.sqlite') {
+    if (typeof db.exportBackupBytes !== 'function') {
+      return adminJsonRes(
+        {
+          error:
+            'Online SQLite file backup is supported on self-hosted Node.js / Docker deployments. On Cloudflare D1, run: npx wrangler d1 export DB --remote --output backup.sql',
+        },
+        501,
+      );
+    }
+    const bytes = await db.exportBackupBytes();
+    const dayTag = new Date(now).toISOString().slice(0, 10);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.sqlite3',
+        'Content-Disposition': `attachment; filename="agy-family-backup-${dayTag}.sqlite"`,
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
   }
 

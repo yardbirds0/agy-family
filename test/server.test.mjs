@@ -3,6 +3,7 @@ import net from 'node:net';
 import test from 'node:test';
 import vm from 'node:vm';
 import { safeVersion } from '../packages/core/src/version-recovery.mjs';
+import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { checkOfflineMembersAndAlert, createApp, evaluateQuotaProgress, resolveFamilyQuotas } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { maybeAlertMemberQuotaThresholds } from '../packages/server-core/src/quota-alerts.mjs';
@@ -8129,4 +8130,450 @@ test('v0.7.12 Orca default-exclusion upgrade: one-time odometer re-baseline avoi
   );
   assert.equal(nativeAlerts.length, 1, 'device without prior Orca history must NEVER bypass odometer.shrink on upgrade');
   assert.equal(nativeAlerts[0].severity, 'high');
+});
+
+test('self-hosted server-node hardening: 0o600 DB permissions, Brotli/Gzip compression, WAL-safe backup.sqlite, DDL cache invalidation, and idempotent close', async (t) => {
+  const { mkdtempSync, rmSync, statSync, writeFileSync } = await import('node:fs');
+  const { get: httpGet } = await import('node:http');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { brotliDecompressSync, gunzipSync } = await import('node:zlib');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agf-server-node-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'data', 'family.db');
+
+  const inst = await startNodeServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath,
+    adminKey: 'adm_stage3_test',
+    disableBackgroundJobs: true,
+  });
+  t.after(() => inst.close());
+
+  const baseUrl = `http://127.0.0.1:${inst.port}`;
+
+  // Trigger initial migration & create a member
+  const addRes = await fetch(`${baseUrl}/api/admin/members`, {
+    method: 'POST',
+    headers: { 'X-Admin-Key': 'adm_stage3_test', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'SelfHostAlice' }),
+  });
+  assert.equal(addRes.status, 201);
+
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(dbPath).mode & 0o777, 0o600, 'SQLite DB file must enforce 0o600 permissions');
+  }
+
+  // Raw HTTP request helper (bypasses undici auto-decompression to verify Content-Encoding & Vary)
+  const rawGet = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpGet(`${baseUrl}${path}`, { headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+    });
+
+  const brRes = await rawGet('/', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(brRes.status, 200);
+  assert.equal(brRes.headers['content-encoding'], 'br');
+  assert.match(String(brRes.headers.vary || ''), /Accept-Encoding/i);
+  const htmlFromBr = brotliDecompressSync(brRes.body).toString('utf8');
+  assert.ok(htmlFromBr.includes('<!doctype html>'));
+
+  const gzRes = await rawGet('/', { 'Accept-Encoding': 'gzip' });
+  assert.equal(gzRes.status, 200);
+  assert.equal(gzRes.headers['content-encoding'], 'gzip');
+  const htmlFromGz = gunzipSync(gzRes.body).toString('utf8');
+  assert.equal(htmlFromGz, htmlFromBr);
+
+  // WAL-safe online backup via GET /api/admin/backup.sqlite
+  const unauthBackup = await fetch(`${baseUrl}/api/admin/backup.sqlite`);
+  assert.equal(unauthBackup.status, 401);
+
+  const backupRes = await fetch(`${baseUrl}/api/admin/backup.sqlite`, {
+    headers: { 'X-Admin-Key': 'adm_stage3_test' },
+  });
+  assert.equal(backupRes.status, 200);
+  assert.equal(backupRes.headers.get('content-type'), 'application/vnd.sqlite3');
+  const backupBytes = Buffer.from(await backupRes.arrayBuffer());
+  assert.equal(backupBytes.subarray(0, 15).toString('utf8'), 'SQLite format 3');
+
+  const restoredPath = join(dir, 'restored.sqlite');
+  writeFileSync(restoredPath, backupBytes);
+  const restoredDb = createSqliteAdapter(restoredPath);
+  try {
+    const row = await restoredDb.get('SELECT name FROM members WHERE name = ?', ['SelfHostAlice']);
+    assert.equal(row?.name, 'SelfHostAlice');
+
+    // Verify statement cache invalidates cleanly on DDL ALTER TABLE
+    await restoredDb.run('CREATE TABLE cache_ddl_test (id INTEGER PRIMARY KEY)');
+    await restoredDb.run('INSERT INTO cache_ddl_test (id) VALUES (1)');
+    assert.deepEqual({ ...(await restoredDb.get('SELECT * FROM cache_ddl_test WHERE id = ?', [1])) }, { id: 1 });
+    await restoredDb.run("ALTER TABLE cache_ddl_test ADD COLUMN label TEXT DEFAULT 'after'");
+    assert.deepEqual(
+      { ...(await restoredDb.get('SELECT * FROM cache_ddl_test WHERE id = ?', [1])) },
+      { id: 1, label: 'after' },
+    );
+  } finally {
+    restoredDb.close();
+  }
+
+  // Re-entrant close settles cleanly without throwing
+  await Promise.all([inst.close(), inst.close()]);
+});
+
+test('Stage 5 web dashboard: external immutable versioned assets, strict script-src self CSP, /api/board ETag 304, dialog ARIA, and zero window.confirm', async () => {
+  const { SERVER_VERSION } = await import('../packages/server-core/src/http-utils.mjs');
+  const db = createSqliteAdapter(':memory:');
+  let clock = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const app = createApp({ db, adminKey: 'adm_stage5', nowFn: () => clock });
+
+  // 1. GET /?assets=external serves lightweight HTML pointing to versioned immutable CSS & JS with strict script-src 'self',
+  //    while default GET / serves the isolate-cached single-file HTML bundle for 100% backwards compatibility
+  const defaultRootRes = await app(new Request('https://family.example/'));
+  assert.equal(defaultRootRes.status, 200);
+  assert.match(await defaultRootRes.text(), /<script>[\s\S]+<\/script>/);
+
+  const rootRes = await app(new Request('https://family.example/?assets=external'));
+  assert.equal(rootRes.status, 200);
+  const csp = rootRes.headers.get('content-security-policy') || '';
+  assert.match(csp, /script-src 'self';/, 'GET /?assets=external must drop unsafe-inline from script-src');
+  const rootHtml = await rootRes.text();
+  assert.ok(rootHtml.includes(`/assets/app.${SERVER_VERSION}.css`));
+  assert.ok(rootHtml.includes(`/assets/app.${SERVER_VERSION}.js`));
+  assert.doesNotMatch(rootHtml, /<script>[\s\S]+<\/script>/, 'external-assets HTML should not inline the 160KB JS bundle');
+
+  // Verify ARIA dialog attributes on all 4 modals
+  for (const id of ['guideOverlay', 'upgradeOverlay', 'adminOverlay', 'confirmOverlay']) {
+    const tagRe = new RegExp(`id="${id}"[^>]*role="dialog"[^>]*aria-modal="true"|role="dialog"[^>]*aria-modal="true"[^>]*id="${id}"`);
+    assert.match(rootHtml, tagRe, `${id} must declare role="dialog" and aria-modal="true"`);
+  }
+
+  // 2. Versioned CSS & JS bundles return weak ETag + Vary: Accept-Encoding + immutable caching + 304 on If-None-Match + HEAD
+  const jsRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`));
+  assert.equal(jsRes.status, 200);
+  assert.equal(jsRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal(jsRes.headers.get('vary'), 'Accept-Encoding');
+  const jsEtag = jsRes.headers.get('etag');
+  assert.match(jsEtag || '', /^W\/"agf-js-/);
+  const jsSource = await jsRes.text();
+  assert.doesNotThrow(() => new Function(jsSource), 'external JS bundle must parse cleanly');
+  assert.ok(jsSource.includes('typeof showConfirmDialog === \'function\''), 'purge confirmation must prefer custom showConfirmDialog modal');
+  assert.equal(jsSource.includes('CSS.escape('), false, 'meter tooltip re-anchoring must not depend on CSS.escape in headless runtimes');
+
+  const js304 = await app(
+    new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`, {
+      headers: { 'If-None-Match': jsEtag },
+    }),
+  );
+  assert.equal(js304.status, 304);
+  assert.equal(js304.headers.get('vary'), 'Accept-Encoding');
+  assert.equal(await js304.text(), '');
+
+  for (const headPath of ['/health', '/', `/assets/app.${SERVER_VERSION}.js`, '/api/board?period=today']) {
+    const headRes = await app(new Request(`https://family.example${headPath}`, { method: 'HEAD' }));
+    assert.equal(headRes.status, 200, `HEAD ${headPath} must return 200`);
+    assert.equal(await headRes.text(), '', `HEAD ${headPath} must have empty body`);
+  }
+
+  const cssRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.css`));
+  assert.equal(cssRes.status, 200);
+  assert.equal(cssRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+
+  // 3. GET /api/board emits weak ETag, returns 304 within same state, and invalidates ETag on mutation
+  const b1 = await app(new Request('https://family.example/api/board?period=today'));
+  assert.equal(b1.status, 200);
+  const etag1 = b1.headers.get('etag');
+  assert.match(etag1 || '', /^W\/"agf-[0-9a-f]{24}"$/);
+
+  clock += 5_000; // 5s silent poll with zero DB changes
+  const b304 = await app(
+    new Request('https://family.example/api/board?period=today', {
+      headers: { 'If-None-Match': etag1 },
+    }),
+  );
+  assert.equal(b304.status, 304);
+  assert.equal(await b304.text(), '');
+
+  // Mutate board state (add a member) -> ETag MUST change and return 200 OK
+  const createRes = await app(
+    new Request('https://family.example/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': 'adm_stage5', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Bob' }),
+    }),
+  );
+  assert.equal(createRes.status, 201);
+
+  const b2 = await app(
+    new Request('https://family.example/api/board?period=today', {
+      headers: { 'If-None-Match': etag1 },
+    }),
+  );
+  assert.equal(b2.status, 200);
+  const etag2 = b2.headers.get('etag');
+  assert.notEqual(etag2, etag1);
+  const b2Json = await b2.json();
+  assert.equal(b2Json.members.length, 1);
+
+  db.close();
+});
+
+test('Stage 6 hardening: agy-family backup CLI works locally, via explicit --url/--admin-key, and via linked host config; backupTo rejects empty path', async (t) => {
+  const { mkdtempSync, rmSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { fileURLToPath } = await import('node:url');
+  const execFileAsync = promisify(execFile);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-family-backup-cli-'));
+  const fakeHome = join(tmp, 'home');
+  const liveDbPath = join(tmp, 'live.sqlite');
+  const cliBin = resolve(fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url)));
+
+  const inst = await startNodeServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: liveDbPath,
+    adminKey: 'adm_backup_cli_key',
+    disableBackgroundJobs: true,
+  });
+  t.after(async () => {
+    await inst.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // backupTo('') must reject before resolve('') turns empty string into process.cwd()
+  await assert.rejects(() => inst.db.backupTo('   '), /Backup destination path is required/);
+
+  const base = `http://127.0.0.1:${inst.port}`;
+  const createRes = await fetch(`${base}/api/admin/members`, {
+    method: 'POST',
+    headers: { 'X-Admin-Key': 'adm_backup_cli_key', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Carol' }),
+  });
+  assert.equal(createRes.status, 201);
+
+  const runCli = async (cliArgs) => {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [cliBin, ...cliArgs], {
+      env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    return { stdout, stderr };
+  };
+
+  // 1. Local --db backup
+  const localOut = join(tmp, 'local-snap.sqlite');
+  await runCli(['backup', '--db', liveDbPath, '--out', localOut]);
+  assert.equal(existsSync(localOut), true);
+
+  // 2. Remote explicit --url + --admin-key backup
+  const explicitOut = join(tmp, 'remote-explicit.sqlite');
+  await runCli(['backup', '--url', base, '--admin-key', 'adm_backup_cli_key', '--out', explicitOut]);
+  assert.equal(existsSync(explicitOut), true);
+
+  // 3. Remote linked-host backup (no --url / --admin-key flags)
+  await runCli(['host', 'link', '--url', base, '--admin-key', 'adm_backup_cli_key']);
+  const linkedOut = join(tmp, 'remote-linked.sqlite');
+  await runCli(['backup', '--out', linkedOut]);
+  assert.equal(existsSync(linkedOut), true);
+
+  for (const snapPath of [localOut, explicitOut, linkedOut]) {
+    const checkDb = createSqliteAdapter(snapPath);
+    try {
+      const row = await checkDb.get('SELECT name FROM members WHERE name = ?', ['Carol']);
+      assert.equal(row?.name, 'Carol');
+    } finally {
+      checkDb.close();
+    }
+  }
+});
+
+test('admin can delete individual member devices (keep usage by default or purge usage) without breaking coverage, double-counting, or device ceiling', async () => {
+  const db = createSqliteAdapter(':memory:');
+  const adminKey = 'adm_dev_del_test_0001';
+  let clock = Date.UTC(2026, 5, 10, 10, 0, 0);
+  const app = createApp({ db, adminKey, autoMigrate: true, nowFn: () => clock });
+  const req = async (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://board.test${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'agy-family', ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    );
+
+  // Create member & sync 3 devices (2 on the same hour to verify conflict-safe merge into __removed__)
+  const created = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { name: 'Alice', email: 'alice@family.test', role: 'manager' },
+    })
+  ).json();
+  const aliceHash = await sha256Hex('alice@family.test');
+  const curHour = Math.floor(clock / 3_600_000) * 3_600_000;
+  const resetAt = clock + 6 * 86_400_000;
+
+  const syncDev = (deviceId, { version = '0.7.18', inputTokens = 100_000, steps = 10, at = clock, withQuota = false } = {}) =>
+    req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${created.token}` },
+      body: {
+        deviceId,
+        client: { kind: 'cli', version, platform: 'macOS' },
+        account: { emailHash: aliceHash, status: 'verified' },
+        syncedAt: at,
+        usageThroughAt: at,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: steps, allTimeTokens: inputTokens },
+        buckets: [
+          { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens, outputTokens: 10_000, cacheReadTokens: 0, steps },
+        ],
+        ...(withQuota
+          ? {
+              subscriptionQuota: {
+                planTier: 'Google AI Ultra',
+                source: 'agy-usage',
+                emailHash: aliceHash,
+                observedAt: at,
+                buckets: {
+                  'gemini-5h': { remainingFraction: 0.95, resetTime: new Date(at + 3 * 3_600_000).toISOString() },
+                  'gemini-weekly': { remainingFraction: 0.90, resetTime: new Date(resetAt).toISOString() },
+                  '3p-weekly': { remainingFraction: 1.0, resetTime: new Date(resetAt).toISOString() },
+                },
+              },
+            }
+          : {}),
+      },
+    });
+
+  assert.equal((await syncDev('dev_keep', { version: '0.7.18', inputTokens: 100_000, steps: 10 })).status, 200);
+  assert.equal((await syncDev('dev_old_a', { version: '0.7.14', inputTokens: 200_000, steps: 20 })).status, 200);
+  assert.equal((await syncDev('dev_old_b', { version: '0.7.16', inputTokens: 300_000, steps: 30 })).status, 200);
+
+  // Advance clock & push a newer quota observation from dev_keep ONLY -> dev_old_a & dev_old_b lag behind coverage
+  clock += 30 * 60_000;
+  assert.equal((await syncDev('dev_keep', { version: '0.7.18', inputTokens: 100_000, steps: 10, at: clock, withQuota: true })).status, 200);
+
+  const boardBefore = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardBefore.members[0].deviceCount, 3);
+  assert.equal(boardBefore.summary.subscriptionPools.gemini.status, 'pending');
+  assert.equal(boardBefore.summary.subscriptionPools.gemini.reason, 'coverage');
+  const totalUsdBefore = boardBefore.members[0].usedUsd;
+  const totalTokensBefore = boardBefore.members[0].usedTokens;
+
+  // Reject spoofing synthetic __removed__ deviceId via /api/sync
+  const spoofRes = await syncDev('__removed__', { inputTokens: 50_000, steps: 5 });
+  assert.equal(spoofRes.status, 400);
+
+  // Validation checks
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/__removed__`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    400,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/nonexistent`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    404,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/mem_missing/devices/dev_old_a`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    404,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, { method: 'DELETE' })).status,
+    401,
+  );
+
+  // 1) Delete dev_old_a (default: preserve historical usage)
+  const delA = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+    })
+  ).json();
+  assert.equal(delA.ok, true);
+  assert.equal(delA.purgeUsage, false);
+  assert.equal(delA.archivedBuckets, 1);
+  assert.equal(delA.purgedBuckets, 0);
+
+  // 2) Delete dev_old_b (also default: merges into existing __removed__ bucket for the same hour without conflict!)
+  const delB = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_old_b`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { purgeUsage: false },
+    })
+  ).json();
+  assert.equal(delB.ok, true);
+  assert.equal(delB.archivedBuckets, 1);
+
+  // Board now shows 1 device, exact same total usage/tokens, AND weekly pool coverage is unblocked -> ready!
+  const boardAfterKeep = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterKeep.members[0].deviceCount, 1);
+  assert.equal(boardAfterKeep.members[0].usedTokens, totalTokensBefore);
+  assert.ok(Math.abs(boardAfterKeep.members[0].usedUsd - totalUsdBefore) < 0.01);
+  assert.equal(boardAfterKeep.summary.subscriptionPools.gemini.status, 'ready');
+
+  // Detail drawer hides __removed__ from devices list while preserving total usage
+  const detailAfterKeep = await (await req(`/api/board/member/${created.member.id}?period=7d`)).json();
+  assert.equal(detailAfterKeep.devices.length, 1);
+  assert.equal(detailAfterKeep.devices[0].deviceTag, '#keep');
+  assert.equal(detailAfterKeep.periodTokens, totalTokensBefore);
+
+  // Admin overview reflects only dev_keep and refreshes member's last_client_version
+  const overview = await (await req('/api/admin/overview', { headers: { 'X-Admin-Key': adminKey } })).json();
+  assert.equal(overview.members[0].devices.length, 1);
+  assert.equal(overview.members[0].devices[0].deviceId, 'dev_keep');
+  assert.equal(overview.members[0].last_client_version, '0.7.18');
+
+  // If retired dev_old_a is still running in the background and re-syncs the same historical bucket,
+  // soft-retirement prevents 2x double-counting (unlike rewriting rows to __removed__) and can be re-retired cleanly!
+  assert.equal((await syncDev('dev_old_a', { version: '0.7.14', inputTokens: 200_000, steps: 20, at: clock })).status, 200);
+  const boardAfterResync = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterResync.members[0].usedTokens, totalTokensBefore, 're-syncing a soft-retired device must never double-count historical usage');
+  assert.equal(boardAfterResync.members[0].deviceCount, 2);
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    200,
+  );
+
+  // 3) Sync a 4th device dev_temp and delete it WITH purgeUsage: true -> usage is permanently removed
+  assert.equal((await syncDev('dev_temp', { version: '0.7.18', inputTokens: 500_000, steps: 50, at: clock })).status, 200);
+  const boardWithTemp = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardWithTemp.members[0].deviceCount, 2);
+  assert.ok(boardWithTemp.members[0].usedTokens > totalTokensBefore);
+
+  const delTemp = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_temp?purgeUsage=1`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { purgeUsage: true },
+    })
+  ).json();
+  assert.equal(delTemp.ok, true);
+  assert.equal(delTemp.purgeUsage, true);
+  assert.equal(delTemp.purgedBuckets, 1);
+  assert.equal(
+    (await db.get('SELECT COUNT(*) AS n FROM quota_solo_baselines'))?.n ?? 0,
+    0,
+    'purgeUsage must also reset quota_solo_baselines so purged spend cannot skew peer solo samples',
+  );
+
+  const boardAfterPurge = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterPurge.members[0].deviceCount, 1);
+  assert.equal(boardAfterPurge.members[0].usedTokens, totalTokensBefore);
+
+  // 4) UI includes device delete action and confirm modal checkbox
+  const html = await (await req('/')).text();
+  assert.match(html, /data-act="delete-device"/);
+  assert.match(html, /id="confirmOptWrap"/);
+  assert.match(html, /id="confirmOptCheck"/);
 });

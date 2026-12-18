@@ -5,6 +5,7 @@ let activeCustomSelect = null;
 let activeCustomBtn = null;
 let activeCustomFocusIdx = -1;
 let confirmResolver = null;
+let confirmHasOption = false;
 
 function syncModalScrollLock() {
   const anyOpen = Boolean(document.querySelector('#adminOverlay.open, #guideOverlay.open, #upgradeOverlay.open, #confirmOverlay.open'));
@@ -15,29 +16,52 @@ function syncModalScrollLock() {
 function resolveConfirmDialog(val) {
   const ov = document.getElementById('confirmOverlay');
   if (ov) ov.classList.remove('open');
+  const chk = document.getElementById('confirmOptCheck');
+  const checked = Boolean(chk && chk.checked);
+  const optWrap = document.getElementById('confirmOptWrap');
+  if (optWrap) optWrap.style.display = 'none';
+  if (chk) chk.checked = false;
   syncModalScrollLock();
   if (confirmResolver) {
     const fn = confirmResolver;
+    const withOpt = confirmHasOption;
     confirmResolver = null;
-    fn(Boolean(val));
+    confirmHasOption = false;
+    fn(withOpt ? { confirmed: Boolean(val), checked: Boolean(val) && checked } : Boolean(val));
   }
 }
 
 function showConfirmDialog(opts) {
+  if (confirmResolver) resolveConfirmDialog(false);
   const ov = document.getElementById('confirmOverlay');
-  if (!ov) return Promise.resolve(false);
+  const hasOption = Boolean(opts && opts.checkboxLabel);
+  if (!ov) return Promise.resolve(hasOption ? { confirmed: false, checked: false } : false);
   closeCustomSelect();
   const titleEl = document.getElementById('confirmTitle');
   const msgEl = document.getElementById('confirmMsg');
+  const optWrap = document.getElementById('confirmOptWrap');
+  const optChk = document.getElementById('confirmOptCheck');
+  const optLbl = document.getElementById('confirmOptLabel');
   const okBtn = document.getElementById('confirmOkBtn');
   const cancelBtn = document.getElementById('confirmCancelBtn');
   if (titleEl) titleEl.textContent = (opts && opts.title) || (lang === 'zh' ? '确认操作' : 'Confirm action');
   if (msgEl) msgEl.textContent = (opts && opts.message) || '';
+  if (optWrap && optChk && optLbl) {
+    if (hasOption) {
+      optLbl.textContent = opts.checkboxLabel;
+      optChk.checked = Boolean(opts.checkboxDefault);
+      optWrap.style.display = 'flex';
+    } else {
+      optWrap.style.display = 'none';
+      optChk.checked = false;
+    }
+  }
   if (okBtn) okBtn.textContent = (opts && opts.confirmText) || (lang === 'zh' ? '确认' : 'Confirm');
   if (cancelBtn) cancelBtn.textContent = (opts && opts.cancelText) || (lang === 'zh' ? '取消' : 'Cancel');
   ov.classList.add('open');
   syncModalScrollLock();
   setTimeout(() => okBtn?.focus(), 20);
+  confirmHasOption = hasOption;
   return new Promise((resolve) => {
     confirmResolver = resolve;
   });
@@ -229,7 +253,7 @@ let minVerMenuOptions = [];
 let minVerFocusIdx = -1;
 
 function getMinVerServerLatest() {
-  return String(adminServerVersion || boardServerVersion || '0.7.18').replace(/^v/i, '').trim();
+  return String(adminServerVersion || boardServerVersion || DEFAULT_SERVER_VERSION).replace(/^v/i, '').trim();
 }
 
 function normalizeMinVerDraft(raw) {
@@ -705,11 +729,31 @@ let autoRefreshSec = (() => {
 })();
 let autoRefreshTimer = null;
 let lastBoardFetchedAt = 0;
+let lastUserInteractionAt = Date.now();
+
+function noteUserInteraction() {
+  const prevIdle = Date.now() - lastUserInteractionAt > 300_000;
+  lastUserInteractionAt = Date.now();
+  if (prevIdle) maybeWakeAutoRefresh();
+}
+window.addEventListener('pointerdown', noteUserInteraction, { passive: true });
+window.addEventListener('keydown', noteUserInteraction, { passive: true });
 
 function formatRefreshLabel(sec) {
   if (!sec) return lang === 'zh' ? '关闭' : 'Off';
   if (sec < 60) return sec + 's';
   return Math.round(sec / 60) + 'm';
+}
+
+function computeEffectiveRefreshDelayMs() {
+  let delayMs = autoRefreshSec * 1000;
+  if (Date.now() - lastUserInteractionAt > 300_000 && delayMs < 30_000) {
+    delayMs = 30_000;
+  }
+  if (typeof consecutiveBoardErrors === 'number' && consecutiveBoardErrors > 0) {
+    delayMs = Math.min(300_000, delayMs * Math.pow(2, Math.min(consecutiveBoardErrors, 4)));
+  }
+  return delayMs;
 }
 
 function scheduleAutoRefresh(delayOverrideMs) {
@@ -720,16 +764,16 @@ function scheduleAutoRefresh(delayOverrideMs) {
   const sel = document.getElementById('autoRefreshSelect');
   if (sel && String(sel.value) !== String(autoRefreshSec)) sel.value = String(autoRefreshSec);
   if (sel) updateCustomSelectTrigger(sel);
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const dot = document.getElementById('syncDot');
-  if (dot) dot.classList.toggle('paused', autoRefreshSec <= 0);
-  if (autoRefreshSec > 0 && !boardInFlight && !boardAuthGated) {
+  if (dot) dot.classList.toggle('paused', autoRefreshSec <= 0 || isOffline);
+  if (autoRefreshSec > 0 && !boardInFlight && !boardAuthGated && !document.hidden && !isOffline) {
     const delay = typeof delayOverrideMs === 'number' && delayOverrideMs >= 0
       ? delayOverrideMs
-      : autoRefreshSec * 1000;
+      : computeEffectiveRefreshDelayMs();
     autoRefreshTimer = setTimeout(() => {
       autoRefreshTimer = null;
-      if (document.hidden) {
-        scheduleAutoRefresh();
+      if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
         return;
       }
       fetchBoard({ silent: true }).catch(() => {});
@@ -738,9 +782,9 @@ function scheduleAutoRefresh(delayOverrideMs) {
 }
 
 function maybeWakeAutoRefresh() {
-  if (document.hidden || autoRefreshSec <= 0 || boardInFlight || boardAuthGated) return;
+  if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false) || autoRefreshSec <= 0 || boardInFlight || boardAuthGated) return;
   const elapsed = Date.now() - lastBoardFetchedAt;
-  const intervalMs = autoRefreshSec * 1000;
+  const intervalMs = computeEffectiveRefreshDelayMs();
   if (elapsed >= intervalMs) {
     fetchBoard({ silent: true }).catch(() => {});
   } else if (!autoRefreshTimer) {
@@ -771,8 +815,24 @@ document.getElementById('autoRefreshSelect')?.addEventListener('change', (ev) =>
   }
 });
 
-document.addEventListener('visibilitychange', maybeWakeAutoRefresh);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (autoRefreshTimer) {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  } else {
+    maybeWakeAutoRefresh();
+  }
+});
 window.addEventListener('focus', maybeWakeAutoRefresh);
+window.addEventListener('online', () => {
+  consecutiveBoardErrors = 0;
+  maybeWakeAutoRefresh();
+});
+window.addEventListener('offline', () => {
+  scheduleAutoRefresh();
+});
 
 document.getElementById('refreshBtn')?.addEventListener('click', () => {
   fetchBoard();
@@ -1018,7 +1078,37 @@ document.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.key === 'Escape') closeRangePopover();
+  if (e.key === 'Escape') {
+    if (document.getElementById('confirmOverlay')?.classList.contains('open')) {
+      resolveConfirmDialog(false);
+      return;
+    }
+    if (document.getElementById('rangePopover')?.classList.contains('open')) {
+      closeRangePopover();
+      return;
+    }
+    if (minVerMenuOpen) {
+      closeMinClientVerMenu(false);
+      return;
+    }
+    if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
+      closeUpgradeModal();
+      return;
+    }
+    if (document.getElementById('guideOverlay')?.classList.contains('open')) {
+      document.getElementById('guideOverlay').classList.remove('open');
+      syncModalScrollLock();
+      return;
+    }
+    if (document.getElementById('adminOverlay')?.classList.contains('open')) {
+      pendingAdminTab = '';
+      pendingAdminFocus = '';
+      closeMinClientVerMenu(false);
+      document.getElementById('adminOverlay').classList.remove('open');
+      syncModalScrollLock();
+      return;
+    }
+  }
 });
 
 document.querySelectorAll('#periodPresets button').forEach((btn) => {
@@ -1194,7 +1284,7 @@ document.getElementById('upgradeBody')?.addEventListener('click', async (e) => {
   }
   const triggerBtn = e.target.closest('#triggerServerUpgradeBtn');
   if (triggerBtn) {
-    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.18').replace(/^v/i, '').trim();
+    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || DEFAULT_SERVER_VERSION).replace(/^v/i, '').trim();
     const ok = await showConfirmDialog({
       title: lang === 'zh' ? '触发云端更新部署' : 'Trigger Cloud Upgrade',
       message: lang === 'zh'
