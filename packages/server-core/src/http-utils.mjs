@@ -429,31 +429,6 @@ const windowUpdates = QUOTA_WINDOWS.flatMap(({ column }, i) =>
     return `${key} = CASE WHEN ${windowGuards[i]} THEN excluded.${key} ELSE ${previous} END`;
   }));
 
-// Keep one row per scope. A late Claude measurement may be newer for Claude
-// even when a newer Gemini write has already advanced the row's observed_at.
-const quotaColumns = QUOTA_WINDOWS.flatMap(({ column }) =>
-  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => column + '_' + suffix));
-const quotaFields = ['scope', 'member_id', 'account_label', 'plan_tier', ...quotaColumns, 'source', 'observed_at', 'updated_at'];
-const newerQuotaRow = "(excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual')";
-const windowGuards = QUOTA_WINDOWS.map(({ column }) =>
-  `(excluded.${column}_pct IS NOT NULL AND (subscription_quotas.${column}_pct IS NULL
-    OR excluded.${column}_observed_at >= COALESCE(subscription_quotas.${column}_observed_at, subscription_quotas.observed_at)
-    OR excluded.source = 'manual'))`);
-const windowUpdates = QUOTA_WINDOWS.flatMap(({ column }, i) =>
-  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => {
-    const key = column + '_' + suffix;
-    // Freeze the old row metadata before a partial upload changes its shared fields.
-    const legacy = {
-      observed_at: 'subscription_quotas.observed_at',
-      provider: `CASE WHEN subscription_quotas.source IN ('manual','${QUOTA_SOURCES.join("','")}') THEN subscription_quotas.source ELSE 'sync' END`,
-      verified: "CASE WHEN subscription_quotas.source = 'sync-unbound' THEN 0 ELSE 1 END",
-    }[suffix];
-    const previous = legacy
-      ? `CASE WHEN subscription_quotas.${column}_pct IS NOT NULL THEN COALESCE(subscription_quotas.${key}, ${legacy}) END`
-      : 'subscription_quotas.' + key;
-    return `${key} = CASE WHEN ${windowGuards[i]} THEN excluded.${key} ELSE ${previous} END`;
-  }));
-
 export const UPSERT_SUBSCRIPTION_QUOTA_SQL = `INSERT INTO subscription_quotas
   (${quotaFields.join(', ')}) VALUES (${quotaFields.map(() => '?').join(', ')})
  ON CONFLICT (scope) DO UPDATE SET

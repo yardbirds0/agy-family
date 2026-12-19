@@ -2021,3 +2021,359 @@ test('deployToCloudflare reconciles mixed Web Deploy Hook + CLI D1 duplicate-col
     /D1 migration failed: Authentication error/,
   );
 });
+
+test('#44: withNodeEnvProxy propagates HTTP(S)_PROXY to background workers and CLI fetches remote boards through HTTP_PROXY automatically', async (t) => {
+  const {
+    hasHttpProxyEnv,
+    supportsNodeUseEnvProxy,
+    withNodeEnvProxy,
+    wakePendingSync,
+  } = await import('../packages/cli/src/pending-sync.mjs');
+  const { execFile } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { promisify } = await import('node:util');
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const execFileAsync = promisify(execFile);
+
+  // 1. Unit checks: no-op when unset, respects explicit NODE_USE_ENV_PROXY=0, sets '1' when proxy is present
+  const cleanEnv = { PATH: '/usr/bin' };
+  assert.equal(hasHttpProxyEnv(cleanEnv), false);
+  assert.equal(withNodeEnvProxy(cleanEnv), cleanEnv, 'must return identical env object when no proxy is configured');
+
+  const optOutEnv = { HTTP_PROXY: 'http://127.0.0.1:7897', NODE_USE_ENV_PROXY: '0' };
+  assert.equal(withNodeEnvProxy(optOutEnv), optOutEnv, 'must respect explicit NODE_USE_ENV_PROXY=0 opt-out');
+
+  const proxyEnv = { HTTPS_PROXY: '   ', http_proxy: 'http://127.0.0.1:7897' };
+  assert.equal(hasHttpProxyEnv(proxyEnv), true, 'whitespace HTTPS_PROXY must not shadow valid http_proxy');
+  if (supportsNodeUseEnvProxy()) {
+    assert.equal(withNodeEnvProxy(proxyEnv).NODE_USE_ENV_PROXY, '1');
+  }
+
+  // 2. wakePendingSync forwards NODE_USE_ENV_PROXY=1 in child env when HTTP_PROXY is active
+  const home = mkdtempSync(join(tmpdir(), 'agf-44-proxy-'));
+  const tunnelSockets = new Set();
+  let upstream = null;
+  let proxy = null;
+  t.after(async () => {
+    for (const sock of tunnelSockets) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    proxy?.closeAllConnections?.();
+    upstream?.closeAllConnections?.();
+    await Promise.all([
+      proxy ? new Promise((r) => proxy.close(r)) : Promise.resolve(),
+      upstream ? new Promise((r) => upstream.close(r)) : Promise.resolve(),
+    ]);
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  });
+
+  let spawnedOpts = null;
+  const origHttpProxy = process.env.HTTP_PROXY;
+  const origNodeUseProxy = process.env.NODE_USE_ENV_PROXY;
+  try {
+    process.env.HTTP_PROXY = 'http://127.0.0.1:7897';
+    delete process.env.NODE_USE_ENV_PROXY;
+    wakePendingSync({
+      home,
+      cfg: { url: 'https://fam.example.test', token: 'agf_tok_44' },
+      cliPath: '/bin/cli.mjs',
+      enqueue: true,
+      spawnFn(_exe, _args, opts) {
+        spawnedOpts = opts;
+        return { pid: process.pid, unref() {} };
+      },
+    });
+  } finally {
+    if (origHttpProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = origHttpProxy;
+    if (origNodeUseProxy === undefined) delete process.env.NODE_USE_ENV_PROXY;
+    else process.env.NODE_USE_ENV_PROXY = origNodeUseProxy;
+  }
+  if (supportsNodeUseEnvProxy()) {
+    assert.equal(spawnedOpts?.env?.NODE_USE_ENV_PROXY, '1');
+  }
+
+  // 3. End-to-end CLI verification: `agy-family status --url http://board.proxy44.invalid` succeeds via HTTP_PROXY tunnel
+  if (!supportsNodeUseEnvProxy()) return;
+
+  upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(
+      JSON.stringify({
+        boardTitle: 'WSL Proxy Family',
+        period: 'today',
+        totals: { tokens: 1000, steps: 2, estUsd: 0.05 },
+        members: [],
+      }),
+    );
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+
+  const connectTargets = [];
+  proxy = http.createServer((req, res) => {
+    connectTargets.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(
+      JSON.stringify({
+        boardTitle: 'WSL Proxy Family',
+        period: 'today',
+        totals: { tokens: 1000, steps: 2, estUsd: 0.05 },
+        members: [],
+      }),
+    );
+  });
+  proxy.on('connect', (req, clientSock, head) => {
+    connectTargets.push(req.url);
+    tunnelSockets.add(clientSock);
+    clientSock.on('close', () => tunnelSockets.delete(clientSock));
+    const upSock = net.connect(upstream.address().port, '127.0.0.1', () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upSock.write(head);
+      upSock.pipe(clientSock);
+      clientSock.pipe(upSock);
+    });
+    tunnelSockets.add(upSock);
+    upSock.on('close', () => tunnelSockets.delete(upSock));
+    upSock.on('error', () => {
+      try {
+        clientSock.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      } catch {
+        clientSock.destroy();
+      }
+    });
+    clientSock.on('error', () => upSock.destroy());
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+
+  const cliBin = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  const cleanChildEnv = {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot || '',
+    HOME: home,
+    USERPROFILE: home,
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+  };
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [cliBin, 'status', '--url', 'http://board.proxy44.invalid', '--view-key', 'vk_proxy44_test'],
+    { env: cleanChildEnv, encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.ok(connectTargets.some((u) => u.includes('board.proxy44.invalid')), 'CLI fetch must route through HTTP_PROXY');
+  assert.match(stdout, /WSL Proxy Family/);
+});
+
+test('#48: Windows statusLine & hooks emit zero-quote space-free .cmd launchers compatible with nvm-windows / Program Files and Go syscall.EscapeArg', async (t) => {
+  const {
+    extractLocalSubscriptionQuota,
+    hashEmailSha256,
+    inspectStatusLineTap,
+    installStatusLineTap,
+    isManagedStatusLineCommand,
+    uninstallStatusLineTap,
+  } = await import('../packages/core/src/index.mjs');
+  const { runFamilyDoctor } = await import('../packages/cli/src/doctor.mjs');
+  const { spawnSync } = await import('node:child_process');
+  const { dirname, basename } = await import('node:path');
+  const { rmdirSync, symlinkSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+
+  // Exact port of Go stdlib `syscall.EscapeArg` (`src/syscall/exec_windows.go`) used by `agy` CLI `exec.Command("cmd", "/c", command)`
+  function goEscapeArg(s) {
+    if (!s) return '""';
+    let needsQuote = false;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '"' || s[i] === ' ' || s[i] === '\t') {
+        needsQuote = true;
+        break;
+      }
+    }
+    if (!needsQuote) return s;
+    let out = '"';
+    let slashes = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\') {
+        slashes++;
+      } else if (s[i] === '"') {
+        out += '\\'.repeat(slashes * 2 + 1) + '"';
+        slashes = 0;
+      } else {
+        out += '\\'.repeat(slashes) + s[i];
+        slashes = 0;
+      }
+    }
+    out += '\\'.repeat(slashes * 2) + '"';
+    return out;
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'agf-48-nvm-'));
+  const fallbackRoot = join(root, 'fb');
+  mkdirSync(fallbackRoot, { recursive: true });
+  const isolatedEnv = { ...process.env, AGY_WIN_LAUNCHER_FALLBACK_ROOT: fallbackRoot };
+  const extraCleanup = [];
+  const junctionsToUnlink = [];
+  t.after(() => {
+    for (const j of junctionsToUnlink) {
+      try {
+        rmdirSync(j);
+      } catch {}
+    }
+    for (const p of extraCleanup) {
+      try {
+        rmSync(p, { recursive: true, force: true });
+      } catch {}
+    }
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const spacedNvmExe = 'C:\\Users\\Sun\\AppData\\Local\\Author Software\\nvm\\installs\\v24.16.0\\node.exe';
+  const spacedCliMjs =
+    'C:\\Users\\Sun\\AppData\\Local\\Author Software\\nvm\\installs\\v24.16.0\\node_modules\\agy-family\\packages\\cli\\bin\\agy-family.mjs';
+
+  // 1. Standard ASCII home + spaced nvm-windows node.exe path
+  const asciiHome = join(root, 'ascii-home');
+  mkdirSync(asciiHome, { recursive: true });
+  const slRes = installStatusLineTap({
+    home: asciiHome,
+    executable: spacedNvmExe,
+    cliPath: spacedCliMjs,
+    platform: 'win32',
+    env: isolatedEnv,
+  });
+  const hookRes = installAntigravityIntegration({
+    home: asciiHome,
+    executable: spacedNvmExe,
+    cliPath: spacedCliMjs,
+    platform: 'win32',
+    env: isolatedEnv,
+  });
+
+  assert.ok(!slRes.tapCommand.includes('"'), 'statusLine command must contain zero double quotes');
+  assert.ok(!/\s/.test(slRes.tapCommand), 'statusLine command must contain zero spaces');
+  assert.equal(goEscapeArg(slRes.tapCommand), slRes.tapCommand, 'Go syscall.EscapeArg must leave statusLine command untouched');
+  assert.equal(existsSync(slRes.tapCommand), true);
+  assert.equal(isManagedStatusLineCommand(slRes.tapCommand), true);
+  assert.equal(inspectStatusLineTap({ home: asciiHome }).installed, true);
+  assert.equal(inspectStatusLineTap({ home: asciiHome }).enabled, true);
+
+  const batchBody = readFileSync(slRes.tapCommand, 'utf8');
+  assert.ok(batchBody.startsWith('@echo off\r\nsetlocal DisableDelayedExpansion\r\n'));
+  assert.ok(batchBody.includes(`"${spacedNvmExe}" -e "process.argv=['node','agy-family','hook-run','statusline'];`));
+  assert.ok(batchBody.includes('exit /b %ERRORLEVEL%\r\n'));
+
+  const hooksJson = JSON.parse(readFileSync(hookRes.hooksFile, 'utf8'));
+  const preInvCmd = hooksJson['agy-family'].PreInvocation[0].command;
+  const stopCmd = hooksJson['agy-family'].Stop[0].command;
+  for (const cmd of [preInvCmd, stopCmd]) {
+    assert.ok(!cmd.includes('"'), `hook command must contain zero double quotes: ${cmd}`);
+    assert.ok(!/\s/.test(cmd), `hook command must contain zero spaces: ${cmd}`);
+    assert.equal(goEscapeArg(cmd), cmd);
+    assert.equal(existsSync(cmd), true);
+  }
+
+  // Simulate agy auto-disabling statusLine (`enabled: false`) after 30 legacy errors -> doctor warns & re-install heals
+  const settingsPath = join(asciiHome, '.gemini', 'antigravity-cli', 'settings.json');
+  const rawSettings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  rawSettings.statusLine.enabled = false;
+  writeFileSync(settingsPath, JSON.stringify(rawSettings));
+  const docBefore = await runFamilyDoctor({ home: asciiHome, offline: true, inspectIntegration: inspectAntigravityIntegration });
+  assert.ok(docBefore.warnings.some((w) => w.includes('禁用状态')));
+  installStatusLineTap({ home: asciiHome, executable: spacedNvmExe, cliPath: spacedCliMjs, platform: 'win32', env: isolatedEnv });
+  assert.equal(inspectStatusLineTap({ home: asciiHome }).enabled, true, 're-install must re-enable auto-disabled statusLine');
+
+  // Uninstall removes all .cmd launcher files cleanly
+  uninstallStatusLineTap({ home: asciiHome, env: isolatedEnv });
+  uninstallAntigravityIntegration({ home: asciiHome, env: isolatedEnv });
+  assert.equal(existsSync(slRes.tapCommand), false);
+  assert.equal(existsSync(preInvCmd), false);
+  assert.equal(existsSync(stopCmd), false);
+
+  // 2. Spaced + Unicode home (`Author Software 我`) resolves via 8.3 short path or ACL-hardened random fallback directory
+  const unicodeSpacedHome = join(root, 'Author Software 我');
+  mkdirSync(unicodeSpacedHome, { recursive: true });
+  const slUnicode = installStatusLineTap({
+    home: unicodeSpacedHome,
+    executable: spacedNvmExe,
+    cliPath: spacedCliMjs,
+    platform: 'win32',
+    env: isolatedEnv,
+  });
+  extraCleanup.push(dirname(slUnicode.tapCommand));
+  assert.ok(!slUnicode.tapCommand.includes('"'));
+  assert.ok(!/\s/.test(slUnicode.tapCommand));
+  assert.ok(/^[\x21-\x7E]+$/.test(slUnicode.tapCommand), 'fallback launcher path must be pure non-space ASCII');
+  assert.equal(goEscapeArg(slUnicode.tapCommand), slUnicode.tapCommand);
+  uninstallStatusLineTap({ home: unicodeSpacedHome, env: isolatedEnv });
+  assert.equal(existsSync(slUnicode.tapCommand), false);
+
+  // 3. Real Windows end-to-end execution through `cmd.exe /c` + Go `syscall.EscapeArg` (`windowsVerbatimArguments: true`)
+  if (process.platform === 'win32') {
+    const winHome = join(root, 'win-live');
+    const spacedRtParent = join(root, 'Author Software', 'nvm');
+    mkdirSync(winHome, { recursive: true });
+    mkdirSync(spacedRtParent, { recursive: true });
+    const juncNodeDir = join(spacedRtParent, 'v24.16.0');
+    symlinkSync(dirname(process.execPath), juncNodeDir, 'junction');
+    junctionsToUnlink.push(juncNodeDir);
+    const liveSpacedNodeExe = join(juncNodeDir, basename(process.execPath));
+    const realCliPath = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
+
+    const liveSl = installStatusLineTap({
+      home: winHome,
+      executable: liveSpacedNodeExe,
+      cliPath: realCliPath,
+      platform: 'win32',
+      env: isolatedEnv,
+    });
+    const liveHook = installAntigravityIntegration({
+      home: winHome,
+      executable: liveSpacedNodeExe,
+      cliPath: realCliPath,
+      platform: 'win32',
+      env: isolatedEnv,
+    });
+    extraCleanup.push(dirname(liveSl.tapCommand));
+    const livePreInvCmd = JSON.parse(readFileSync(liveHook.hooksFile, 'utf8'))['agy-family'].PreInvocation[0].command;
+
+    const childEnv = { ...process.env, HOME: winHome, USERPROFILE: winHome };
+    const slRun = spawnSync('cmd.exe', ['/c', goEscapeArg(liveSl.tapCommand)], {
+      windowsVerbatimArguments: true,
+      input: JSON.stringify({
+        email: 'sun48@example.test',
+        plan_tier: 'Google AI Pro',
+        quota: { 'gemini-weekly': { remaining_fraction: 0.77 } },
+      }),
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.equal(slRun.status, 0, `cmd /c statusLine failed: ${slRun.stderr}`);
+    const q = extractLocalSubscriptionQuota({
+      home: winHome,
+      expectedEmailHash: hashEmailSha256('sun48@example.test'),
+    });
+    assert.equal(q?.buckets?.['gemini-weekly']?.remainingFraction, 0.77);
+
+    const preRun = spawnSync('cmd.exe', ['/c', goEscapeArg(livePreInvCmd)], {
+      windowsVerbatimArguments: true,
+      input: JSON.stringify({ invocationNum: 0, lastUserInput: '/family help' }),
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.equal(preRun.status, 0, `cmd /c PreInvocation failed: ${preRun.stderr}`);
+    const preParsed = JSON.parse(preRun.stdout.trim());
+    assert.equal(preParsed.terminationBehavior, 'terminate');
+
+    uninstallStatusLineTap({ home: winHome, env: isolatedEnv });
+    uninstallAntigravityIntegration({ home: winHome, env: isolatedEnv });
+  }
+});
