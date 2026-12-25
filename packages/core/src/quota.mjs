@@ -927,6 +927,9 @@ function evaluateStatusLineCacheMerge(
   if (!captured) {
     return { valid: true, captured: false, mergedBuckets, nextSlot: null, accounts: null };
   }
+  if (!captured) {
+    return { valid: true, captured: false, mergedBuckets, nextSlot: null, accounts: null };
+  }
   if (!writeOutcome.captured) {
     return { captured: false, matchedMaster: false, emailHash, quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }) };
   }
