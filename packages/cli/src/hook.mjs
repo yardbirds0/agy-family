@@ -116,7 +116,7 @@ When the \`agy-family\` \`PreInvocation\` hook is active in \`~/.gemini/config/h
 - \`/family open [group]\` — passwordless one-time browser login link
 - \`/family sync\` or \`/family sync --full\` — trigger immediate delta or full sync
 - \`/family update\` — upgrade the \`agy-family\` CLI & refresh hooks/skill in place
-- \`/family audit\` — inspect the exact last uploaded JSON payload
+- \`/family audit\` — inspect the last saved member sync payload
 - \`/family join [--force] agyfam://join?d=...\` / \`/family leave [group|--all]\`
 
 ## When This Skill Reaches the Model
@@ -124,7 +124,7 @@ When the \`agy-family\` \`PreInvocation\` hook is active in \`~/.gemini/config/h
 Never print or expose secrets (\`AGY_FAMILY_ADMIN_KEY\`, \`host.json\`/\`hosts.json\` \`adminKey\`, \`client.json\` bearer tokens, or Google OAuth/keychain credentials).
 
 ### Common CLI Workflows (Node.js >= 22.13)
-- **Check / sync / audit**: \`agy-family status --period 7d\`, \`agy-family sync --refresh-quota\`, \`agy-family audit\`, \`agy-family ls\`, \`agy-family open\`
+- **Check / sync / audit**: \`agy-family status --period 7d\`, \`agy-family sync\`, \`agy-family audit\`, \`agy-family ls\`, \`agy-family open\`
 - **Manager deploy or upgrade (Cloudflare Workers + D1)**:
   \`agy-family deploy\` (interactive ↑/↓ wizard on first run) · \`agy-family update --server\`
 - **Bind master quota / invite member / link board**:
@@ -135,7 +135,7 @@ Never print or expose secrets (\`AGY_FAMILY_ADMIN_KEY\`, \`host.json\`/\`hosts.j
   - \`Invalid or revoked member token\`: ask manager for a fresh invite and re-run \`agy-family join "..."\`.
   - Admin console re-prompts after key rotation / \`v0.6.40\` upgrade: run \`agy-family open\` to issue a fresh key-bound \`HttpOnly\` admin session.
   - For \`mismatch\` (\`非家庭组号 · 免计\`), check the active account in Antigravity. Non-family usage is excluded.
-  - For stale or missing quota, inspect \`agy-family master status\`. A requested \`agy-family sync --refresh-quota\` checks the official agy once.
+  - For stale quota, inspect \`agy-family master status --no-probe\`. An explicit \`agy-family sync --refresh-quota\` requests a live reading from the official CLI.
   - To keep checking quota across account switches, the user can run \`agy-family login\` with the bound account. Inspect \`agy-family login --status\` and remove the saved sign-in with \`agy-family logout\`. Keep \`quota-profiles/\` private.
   - Outdated client (\`旧版\`): upgrade with \`agy-family update\`.
 `;
@@ -882,7 +882,7 @@ function formatStatusText(board, cfg) {
         const g = mq.gemini || {};
         const tp = mq.thirdParty || {};
         const fmtP = (pct, ms) => (pct !== null && pct !== undefined ? `${numSafe(pct)}%${ms ? ` (${fmtResetCdShort(ms)})` : ''}` : '—');
-        const tier = mq.planTier ? ` (${sanitizePlainInline(mq.planTier, 40)})` : '';
+        const tier = mq.planTierReference ? '（套餐待核验）' : mq.planTier ? ` (${sanitizePlainInline(mq.planTier, 40)})` : '';
         return `主号订阅额度${tier}：Gemini 5h ${fmtP(g.fiveHourPct, g.fiveHourResetInMs)} · 周 ${fmtP(g.weeklyPct, g.weeklyResetInMs)} | Claude 5h ${fmtP(tp.fiveHourPct, tp.fiveHourResetInMs)} · 周 ${fmtP(tp.weeklyPct, tp.weeklyResetInMs)}`;
       })()
     : '';
@@ -942,9 +942,11 @@ function formatStatusText(board, cfg) {
           ? ' · 🔒Gemini已锁'
           : ' · 🔒已锁定'
       : m.lock?.deferred
-        ? m.lock.deferReason === 'unattributed'
-          ? ' · ⏳暂缓锁(未归因)'
-          : (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
+        ? m.lock.deferReason === 'low-report-rate'
+          ? ' · ⏳暂缓锁(费率待核实)'
+          : m.lock.deferReason === 'unattributed'
+            ? ' · ⏳暂缓锁(未归因)'
+            : (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
         : '';
     const hasUnlimitedPool = Boolean(m.subscriptionUsage?.gemini?.unlimited || m.subscriptionUsage?.thirdParty?.unlimited);
     const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota && !hasUnlimitedPool;
