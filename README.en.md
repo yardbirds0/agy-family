@@ -61,7 +61,7 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 - **Key safeguards**:
   - **Per-pool enforcement**: In dual-pool mode, hitting your Gemini limit only pauses Gemini while allowing explicit Claude models (and vice versa).
   - **Instant unlock &amp; automatic reset**: Automatically clears when the weekly pool resets; raising a member's quota or clicking Unlock in Admin Console takes effect on their very next request.
-  - **Pending usage after a weekly reset**: While devices are behind, Gemini and Claude are estimated separately. Before the family has verified five percentage points of usage this week, the server can use the previous cycle's trusted rate for the same family, plan and pool. Unexplained drops stay pending until usage is recalculated after sync. With neither a current checkpoint nor a usable sample, the full drop is still shared by reported usage and estimates may be high. Each pool keeps one internal sample with the reset time, plan, active member IDs and reference cost per percentage point. Upgrades leave it empty. Each pool checks its own timestamps so late or same-time replays of plan changes and balance increases cannot clear a newer sample.
+  - **Pending usage after a weekly reset**: While devices are behind, Gemini and Claude are estimated separately. Before the family has verified five percentage points of usage this week, the server can use the previous cycle's trusted rate for the same family, plan and pool. Unexplained drops stay pending until usage is recalculated after sync. Without a current checkpoint or a usable sample, the board usually splits the full drop across reported usage. After a marked mid-cycle reset, if another member is behind and usage has a reference price, the board uses the plan and pool to estimate how much of the drop those reports can explain. The remainder stays pending. Manual balances do not trigger this estimate. Each pool keeps one internal sample with the reset time, plan, active member IDs and reference cost per percentage point. Upgrades leave it empty. Each pool checks its own timestamps so late or same-time replays of plan changes and balance increases cannot clear a newer sample.
   - **Auto-lock while devices are offline**: By default, substantial reported usage can trigger a provisional lock, which clears if later syncs bring usage under the limit. To avoid these locks, enable **Quotas & rules → Auto-lock → Wait for usage sync before auto-locking** (`autoLockRequireFullSync`, off by default). For subscriptions, provisional overages then trigger alerts and show who still needs to sync. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but manual locks and individual spending caps still apply.
   - **Exemptions and usage reports during a lock** — Managers are exempt by default, personal accounts remain usable and `/family` always works. When only Claude is locked, `lock.bypassed` alerts include only Claude increases. Hourly totals cannot identify when a request started. A report may include backfill or work already in progress.
 
@@ -127,7 +127,73 @@ Usage syncs automatically after each turn, and you can use zero-token `/family` 
 - `/family audit` — preview the last saved member sync payload
 - `/family sync` · `agy-family update` · `agy-family uninstall` — manual sync / upgrade / uninstall
 
-> **Members bound to a Google account (Orca)**: Because Orca conversation databases do not record per-step account ownership and do not trigger CLI Stop hooks, bound-account mode **skips Orca usage by default** (even when a local OAuth token file matches your family email) so personal-account usage cannot mix in after mid-session switches. If you use Orca on a device **exclusively with your family account**, you can explicitly opt in via `agy-family trust-hosted on` (or one-shot `agy-family sync --trust-hosted`). Turning it off (`agy-family trust-hosted off`) clears queued Orca retries and replay baselines on the next sync while keeping already-stored history intact (`v0.7.12+` servers automatically perform a one-time odometer re-baseline on upgrade so default exclusion does not trigger false DB-deletion alerts). Other sources and unbound members are unaffected.
+#### T3 Code, Orca, Paseo and other ACP clients
+
+Join on the **host running `agy acp` and storing the conversation databases**, including the relevant WSL or remote environment. A normal join enables automatic sync. Existing members can run `agy-family hook on` and restart their client sessions. Each Stop event queues usage for upload at the board's configured interval.
+
+| Client | Board source | Setup |
+| --- | --- | --- |
+| Paseo, Zed, JetBrains and other clients running default `agy acp` | CLI | Uses the CLI store and global hooks. Each shared record counts once. |
+| Orca | Orca | Scans desktop storage and `~/.orca/agy-sessions`. Recognizes `ORCA_USER_DATA_PATH` and `ORCA_USER_DATA`. Sessions that load global hooks can sync automatically. Bound accounts require opt-in below. |
+| T3 Code | T3 Code | Installs the `agy-family-sync` plugin in existing isolated profiles. Keep `T3CODE_HOME` consistent for custom paths. Run `agy-family sync` after adding an instance. |
+| Standalone ACP | ACP | Discovers `~/.gemini/antigravity-acp`, stores under `GEMINI_HOME`, and the data directory in `ANTIGRAVITY_HOME`. Register other profiles below. |
+
+**Orca accounts**. A conversation can span multiple logins, and the database lacks historical per-step identities. If Orca uses only your family account, run `agy-family trust-hosted orca` to include only Orca stores with a matching verified login. Append `--group <name or index>` to select one family. Run `agy-family trust-hosted off` to restore the default and drop pending Orca retries on the next sync. Existing board history stays intact. The broader `trust-hosted on` and one-time `sync --trust-hosted` options also trust unverified Orca, T3 and ACP stores. Use these only when all those clients use the family account exclusively.
+
+**Custom profiles**. Replace the example with the absolute path your client passes to `agy acp --gemini-dir`. The defaults are `antigravity-cli/conversations` and `antigravity-acp/conversations` inside it. For a custom `--app-data-dir`, append the same option to `acp add`. Specify the parent of `conversations` as an absolute path or a path relative to the profile.
+
+```sh
+agy-family acp add "/path/to/agent-profile"
+agy-family acp list
+agy-family sync --dry-run --no-probe
+```
+
+- Registrations stay local. With hooks enabled, isolated profiles get a Stop-only plugin that preserves `config/hooks.json`. It provides no pre-send blocking or `/family` commands. Add `--no-hook` to register for scanning only. Use `agy-family acp remove "/path/to/agent-profile"` to unregister while retaining sign-in and conversation files.
+- Use `agy-family hook status` to see plugin counts and `agy-family doctor --offline` to check for missing plugins and skipped databases. For conflicts, read-only profiles or clients without hook support, keep `agy-family sync --watch --no-probe` running on the host. `agy-family hook off` removes unmodified managed plugins.
+- Bound accounts exclude hosted stores with a known different login or API billing. The client keeps observed account-switch intervals locally to avoid charging personal usage after a switch back. Changes that start and end between scans cannot be reconstructed reliably. Use separate profiles per account.
+
+#### Usage jumped after forking a conversation
+
+Desktop, standalone IDE and CLI each count shared history once and keep the turns added in every branch. Step fingerprints stay on the device.
+
+Upgrade the board first. Cloudflare deployments need `0020_native_fork_dedup.sql` and Node.js migrates on startup. Then update the member's `agy-family`, keep the original conversation files in place and run `agy-family sync --full --no-probe` on the affected device. The default window is 31 days. The board corrects verified duplicate usage and reference costs once. It preserves prior totals if the file count fell, the device has a recorded downgrade or the copies cannot explain the reduction.
+
+#### When does the client run the official `agy`?
+
+Incoming statusLine events can supply balances directly. When readings are missing or stale after a turn, the client may also launch `agy` to read statusLine. Login checks, manual refreshes and refresh requests from the board may invoke it too. `agy-family sync --no-probe` uses cached readings for that sync only. Subsequent hooks continue as usual.
+
+To distinguish accounts, the client may read identity information from local login state, OAuth files or system credentials. The board receives verification results, necessary digests, usage and balances. **Google tokens stay off the board.** Inspect identities with `agy-family doctor --offline` and preview a member payload with `agy-family sync --dry-run`. The project cannot guarantee how a provider will treat an account.
+
+#### A provider reset partway through a week
+
+The subscription board's **Cycle** filter counts Gemini and Claude from their respective weekly starts. A marked start takes precedence. Otherwise the board uses the next reset minus seven days. If no weekly start is available, the filter uses the billing month. Monthly spending caps and AI Credits keep their existing billing period.
+
+The board detects some rebounds automatically. Managers can also mark the reset time. When a reset splits an hour, the weekly calculation subtracts the last observed counters per device, source and model at the reset. For example, if 100 steps were reported before the reset and the hourly total reaches 105, the new cycle counts 5 steps. Historical reports still show 105.
+
+The server periodically removes temporary readings and receipt time offsets older than 15 days. Splits are approximate if readings are missing from before an upgrade, the first upload spans a reset, or rapid updates were combined. Node.js migrates automatically. Apply D1 migrations through [0025](./packages/worker/migrations/0025_quota_checkpoints.sql) on Cloudflare.
+
+#### Sync both quota pools when you only use the IDE
+
+Join with an invite bound to your family email. Managers can bind during deployment or run `agy-family master bind` on a linked computer. **If your IDE provides a signed-in official `agy` executable, you can use it without installing another CLI or quota tool.** A linked manager can sync after a turn even without a separate member seat.
+
+| Situation | What to do |
+| --- | --- |
+| IDE only | Use the IDE normally. At the end of a turn the client syncs usage and, when needed, reads the official [statusLine](https://antigravity.google/docs/cli/statusline/) without sending a model prompt. |
+| You switch accounts or `agy` is signed out | Optionally run `agy-family login` once and select the bound family account in the official [Google sign-in flow](https://antigravity.google/docs/install/?tab=cli). Members and managers can both use it. |
+| Check balances now | Run `agy-family sync --refresh-quota` (all joined groups and bound masters) or `agy-family master sync` (defaults to the active explicitly bound board; pass `--group <name>` or `--all` for others). Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
+| Missing quota | Run `agy-family master status` for sign-in status, timestamps, sources and the last refresh result. For a mismatch or `#3501`, check the account and plan in the official app. |
+
+**Keep checking the manager quota after switching accounts** by running `agy-family login` once with the manager account on the bound device. Refreshes prefer the saved sign-in matching the bound email. The IDE and regular CLI can keep using a personal account. Personal usage remains excluded under the usual attribution rules. Sign in separately for this feature even if you signed in through your IDE, `agy` or an earlier preview. Existing credentials are never copied into the new profile.
+
+- `agy-family login --status` shows masked emails and sign-in status. If authorization expires, run `agy-family login` again. Cancelling or selecting the wrong account preserves the previous sign-in.
+- `agy-family logout` deletes the local quota sign-in and leaves the IDE and regular CLI signed in. For multiple accounts, use `agy-family logout --email <address>` or `agy-family logout --all`. Local removal does not revoke access at Google.
+- This feature requires an official `agy` 1.5.28+ build that supports isolated storage. It follows [T3 Code’s account isolation approach](https://github.com/pingdotgg/t3code/issues/41973). Sign-in stops if the client cannot verify isolation. The official `agy` saves and refreshes credentials under `~/.config/agy-family/quota-profiles/`. Keep this sensitive directory private and out of sync services. Encryption at rest is not guaranteed. The board never receives these credentials.
+
+Discovery includes `~/.gemini/bin`, `~/.local/bin`, `%LOCALAPPDATA%\agy\bin` on Windows, and `PATH`. Set `AGY_BIN` to the absolute path of the official executable to override discovery. Windows uses `agy.exe` with PowerShell/ConPTY. macOS prefers the system `expect` utility, with Python 3 as the POSIX fallback. After a turn the client may probe statusLine when a reading is missing, reset or at least 15 minutes old. Regular statusLine probes have a ten-minute cooldown. Manual and board-requested refreshes are handled separately.
+
+**Admin → Master subscription → Request refresh** queues a single request for the next regular sync on a linked manager device. It expires after 10 minutes. The board receives quota and status without Google tokens. Upgrade the server alongside the client. Cloudflare deployments require the latest D1 migrations and the self-hosted Node.js server migrates its database on startup.
+
+Gemini and Claude each have independent five-hour and weekly timestamps. Missing readings stay unknown. Readings older than two hours and unverified readings cannot trigger automatic quota locks. If you have only the desktop app, your IDE provides no usable `agy`, or Google denies quota access, usage still syncs. Verified members can supply shared readings. Managers can also enter remaining percentages from the official UI with a command such as `agy-family master set --tier Pro --gemini-weekly 68 --3p-weekly 42`.
 
 #### Usage jumped after forking a conversation
 
@@ -202,7 +268,7 @@ Common multi-account workflows are isolated automatically, with one explicit bou
 - **Switching between family and personal accounts (even mid-hour)**: With SHA-256 email binding, a local incremental attribution ledger (`account-ledger.json`) tracks raw watermarks per turn. Tokens spent while switched to a personal account are recorded as excluded deltas, so mid-hour switches neither bill personal usage to the family board nor lose subsequent family turns.
 - **Desktop, IDE and CLI** — When multiple accounts or clients are in use, the local ledger holds back usage it cannot attribute. A manual sync or preview reports this. A later sign-in counts only new usage, so some older turns may go uncounted. A delayed CLI statusLine can confirm unchanged counters for steps within the last five minutes. Check each client's account status with `agy-family doctor --offline`.
 - **Joining multiple family groups on one computer**: `agy-family join` supports coexisting memberships bound to distinct emails with isolated per-group ledgers, and `agy-family login` stores isolated quota profiles (`quota-profiles/`) so shared quota refreshes keep working while your daily IDE/CLI is signed into a personal account.
-- **Known limitation**: Official local SQLite `steps` tables do not store an email column on each individual step, so attribution relies on real-time turn hooks (`Stop` / `statusLine`). If hooks are disabled while repeatedly switching accounts offline—or in third-party frontends that record no per-step identity and fire no hooks (such as Orca, excluded by default under bound mode)—historical steps cannot be retroactively split by account.
+- **Known limitation**: Official local SQLite `steps` tables do not store an email column on each individual step, so attribution relies on real-time turn hooks (`Stop` / `statusLine`). If a client does not trigger a sync while you change accounts, historical steps cannot be reliably split by account.
 
 ---
 
