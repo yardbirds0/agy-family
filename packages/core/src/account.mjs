@@ -1003,18 +1003,6 @@ export function applyAccountAttributionFilter(
     }
   }
 
-  // A delayed statusLine can identify a recent CLI turn (#43). Check actual
-  // step times because re-scanning an old DB also advances ledger.updatedAt.
-  const recentCliSteps = new Map();
-  if (validPrev && ledger.unknown && cliStatusAt && cliStatusAt >= ledger.updatedAt &&
-      cliStatusAt <= now && now - cliStatusAt <= CLI_SESSION_TTL_MS) {
-    for (const e of entries) {
-      if (e.source !== 'cli' || e.ts > cliStatusAt || cliStatusAt - e.ts > CLI_SESSION_TTL_MS) continue;
-      const key = `${toHourBucketMs(e.ts)}|cli|${e.model}`;
-      recentCliSteps.set(key, (recentCliSteps.get(key) || 0) + 1);
-    }
-  }
-
   // Track whether both Desktop App and 2.x IDE contributed to the same (hourMs, model) so
   // single-surface upgrades inherit legacy `hour|desktop|model` ledger state cleanly while
   // coexisting dual-surface hours stay strictly isolated per surface.
