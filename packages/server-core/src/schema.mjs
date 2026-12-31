@@ -27,7 +27,9 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
 // 2026-12-28.1 = independent device activity timestamps (#68).
 // 2026-12-28.2 = optional manual lock scope (#67).
-export const SCHEMA_VERSION = '2026-12-28.2';
+// 2026-12-31.1 = weekly_pool_snapshots.segments_json to accumulate mid-cycle resets under the same resetAt.
+// 2026-12-31.2 = immutable monthly billing statements (#75).
+export const SCHEMA_VERSION = '2026-12-31.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -227,6 +229,36 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     total_tokens INTEGER NOT NULL DEFAULT 0,
     total_steps INTEGER NOT NULL DEFAULT 0,
     member_shares_json TEXT NOT NULL,
+    segments_json TEXT,
+    observed_at INTEGER NOT NULL,
+    sealed_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (pool, cycle_reset_at)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_reset ON weekly_pool_snapshots (cycle_reset_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS billing_statements (
+    start_ms INTEGER PRIMARY KEY,
+    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+    confirmed_at INTEGER NOT NULL,
+    timezone_offset_min INTEGER NOT NULL,
+    usage_stamp TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS weekly_pool_snapshots (
+    pool TEXT NOT NULL,
+    cycle_reset_at INTEGER NOT NULL,
+    cycle_start_ms INTEGER NOT NULL,
+    plan_tier TEXT NOT NULL DEFAULT '',
+    remaining_pct REAL NOT NULL,
+    consumed_pct REAL NOT NULL,
+    attributed_consumed_pct REAL NOT NULL,
+    unattributed_pct REAL NOT NULL DEFAULT 0,
+    pending_coverage_pct REAL NOT NULL DEFAULT 0,
+    total_usd REAL NOT NULL DEFAULT 0,
+    total_weight_usd REAL NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_steps INTEGER NOT NULL DEFAULT 0,
+    member_shares_json TEXT NOT NULL,
     observed_at INTEGER NOT NULL,
     sealed_at INTEGER,
     updated_at INTEGER NOT NULL,
@@ -301,6 +333,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   poolTotalCredits: 0,
   monthlyPlanCost: 0,
   monthlyPlanCurrency: 'USD',
+  billingEnabled: false,
   customPricing: null,
   quotaMultipliers: null,
   pricingCache: null,
@@ -375,6 +408,12 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
     [
       ['downgraded_at', 'ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER'],
       ['retired_at', 'ALTER TABLE member_devices ADD COLUMN retired_at INTEGER'],
+    ],
+  ],
+  [
+    'weekly_pool_snapshots',
+    [
+      ['segments_json', 'ALTER TABLE weekly_pool_snapshots ADD COLUMN segments_json TEXT'],
     ],
   ],
 ]);
@@ -567,6 +606,7 @@ export async function ensureSchema(db) {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const USAGE_RETENTION_MS = 732 * DAY_MS;
 
 export async function pruneStaleRecords(
   db,
@@ -576,7 +616,7 @@ export async function pruneStaleRecords(
     alertLogTtlMs = 60 * DAY_MS,
     quotaSnapshotsTtlMs = 30 * DAY_MS,
     integrityEventsTtlMs = 90 * DAY_MS,
-    usageBucketsTtlMs = 732 * DAY_MS,
+    usageBucketsTtlMs = USAGE_RETENTION_MS,
     weeklySnapshotsTtlMs = 180 * DAY_MS,
   } = {},
 ) {
